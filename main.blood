@@ -13,10 +13,11 @@ const HIGH_PRESSURE: u64 = 100
 /// "The window has a new size", on Linux.
 const SIGWINCH: i32 = 28
 
-/// Shown by `?` and `bp --help`. Has to fit in 80 columns and 15 rows.
+/// Shown by `?` and `bp --help`. Has to fit in 78 columns and 15 rows.
 const HELP: str = """
 Pressure   % of the last 10 seconds some/all programs had to wait; 0 is good
 Heartbeat  the longer programs wait, the faster it beats
+load       programs running or queued, ↑ rises ↓ falls; red: over CPU threads
 
 Tab        next screen: agents, ports, programs
 ↑ ↓        move the selection
@@ -106,6 +107,10 @@ pub struct Stall { some: u64 = 0, all: u64 = 0 }
 @derive(Copy)
 pub struct Pressure { memory: Stall = Stall {}, disk: Stall = Stall {}, cpu: Stall = Stall {} }
 
+/// Tenths of a program running or queued, on average over 1 and 5 minutes.
+@derive(Copy)
+pub struct Load { now: u64 = 0, before: u64 = 0, threads: u64 = 0 }
+
 @derive(Copy, Eq)
 pub enum Screen { Agents, Ports, Programs }
 
@@ -118,7 +123,7 @@ pub struct State {
     memory: Memory = Memory {}
     /// `.None` on a kernel without pressure information.
     pressure: Option<Pressure> = .None
-    load: str = ""
+    load: Load = Load {}
     error: str = ""
     table: tui.kit.TableState = tui.kit.TableState {}
     /// Tab steps through the screens.
@@ -486,6 +491,22 @@ priv fn parse_stall(text: str) -> Stall {
     out
 }
 
+/// Parses `/proc/loadavg` (`3.42 2.87 1.95 ...`), and counts the `cpu0`, `cpu1`... lines of `/proc/stat`.
+priv fn parse_load(text: str, stat: str) -> Load {
+    let words = std.text.split_whitespace(text)
+    let out = Load {}
+    if words.len() >= 2 {
+        out.now = (std.num.parse_u64(std.text.replace(words[0], ".", "")) ?? 0) / 10
+        out.before = (std.num.parse_u64(std.text.replace(words[1], ".", "")) ?? 0) / 10
+    }
+    for line in stat.lines() {
+        if line.starts_with("cpu") && !line.starts_with("cpu ") { out.threads += 1 }
+    }
+    out
+}
+
+priv fn trend(l: Load) -> str { if l.now > l.before { "↑" } else if l.now < l.before { "↓" } else { "→" } }
+
 /// Which idle agent to close when programs are waiting for memory: the one that frees the most.
 priv fn advice(agents: Vec<Agent>, memory: Stall) -> str {
     if memory.some < HIGH_PRESSURE { return "" }
@@ -824,7 +845,8 @@ priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     parse_ports(tcp, s.owners, mut ports)
     parse_ports(tcp6, s.owners, mut ports)
     let memory = parse_memory(std.sys.Fs.read_text("/proc/meminfo")?)
-    let load = std.text.split_whitespace(std.sys.Fs.read_text("/proc/loadavg")?)
+    let stat = std.sys.Fs.read_text("/proc/stat")?
+    let load = parse_load(std.sys.Fs.read_text("/proc/loadavg")?, stat)
     for p in mut ports {
         if p.pid == 0 { continue }
         for q in procs {
@@ -845,7 +867,7 @@ priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     let wall = std.sys.Clock.wall().ns.to_u64() / 1_000_000
     let folders = [std.sys.Fs.read_link("/proc/${a.pid}/cwd") ?? "" for a in agents]
     let kinds = [a.name.clone() for a in agents]
-    let boot = (std.num.parse_u64(between(std.sys.Fs.read_text("/proc/stat")?, "btime ", "\n")) ?? 0) * 1000
+    let boot = (std.num.parse_u64(between(stat, "btime ", "\n")) ?? 0) * 1000
     let n: u64 = 0
     for a in mut agents {
         let cwd = folders[n].clone()
@@ -897,7 +919,7 @@ priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
             cpu: parse_stall(std.sys.Fs.read_text("/proc/pressure/cpu")?),
         })
     } else { .None }
-    s.load = if load.len() >= 3 { "${load[0]}  ${load[1]}  ${load[2]}" } else { "" }
+    s.load = load
 }
 
 /// Refreshes when due. A failed refresh keeps the last data and shows the error.
@@ -1149,7 +1171,9 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
             v.text("Blood Pressure ", .{ bold: true })
             v.text(trace(frame, period, PULSE_CELLS), .{ foreground: th.accent.foreground })
             v.spacer(.Fill, .fixed(1))
-            v.text("Load: ${s.load}", .{ foreground: th.quiet.foreground })
+            let over = s.load.now > s.load.threads * 10
+            v.text("load ", .{ foreground: th.quiet.foreground })
+            v.text("${decimal(s.load.now)} ${trend(s.load)}", .{ bold: true, foreground: if over { th.danger.foreground } else { th.text.foreground } })
         }
         v.col(.{ padding: .all(1), width: .Fill }) { mut v =>
             bar(mut v, "Memory", std.u64.saturating_sub(s.memory.total, s.memory.available), s.memory.total)

@@ -311,3 +311,10 @@ test "the screen shows ports, and keys move the selection" {
     assert on_key(mut state, down[0]) is .Redraw
     assert state.table.selected == 1
 }
+
+test "the load counts CPU threads and shows its direction" {
+    let stat = "cpu  1 2 3\ncpu0 1 2\ncpu1 1 2\nintr 5\nbtime 9\n"
+    let load = parse_load("3.42 2.87 1.95 2/900 123\n", stat)
+    assert load.now == 34 && load.before == 28 && load.threads == 2 && trend(load) == "↑"
+    assert trend(Load { now: 1, before: 2 }) == "↓" && trend(Load { now: 2, before: 2 }) == "→"
+}

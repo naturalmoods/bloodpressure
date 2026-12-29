@@ -923,40 +923,53 @@ priv fn repaint() needs { std.sys.Fs, std.sys.Process } {
 
 // --- screen ---
 
-/// Blood's own reds, from its logo and website, on its near-black background.
+priv fn pen(rgb: u32) -> tui.InkPen { tui.InkPen { foreground: ui.tokens.PackedColor.hex(rgb) } }
+
+/// The colours of Blood's website, and no others: two reds, white and greys on near-black.
 priv fn blood_theme(depth: std.sys.ColorDepth) -> tui.Theme {
-    let ruby = tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xdc1f3a) }
     tui.Theme {
         base: ui.tokens.PackedColor.hex(0x0c0c0c),
-        raised: ui.tokens.PackedColor.hex(0x1c1013),
+        raised: ui.tokens.PackedColor.hex(0x151413),
         selected: ui.tokens.PackedColor.hex(0x4a0d18),
-        title: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xff4157) },
-        accent: ruby,
-        danger: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xff4157) },
-        border: ui.tokens.PackedColor.hex(0x3a2025),
+        text: pen(0xeeecea),
+        title: pen(0xffffff),
+        quiet: pen(0x878787),
+        accent: pen(0xd8213b),
+        ok: pen(0xffffff),
+        warn: pen(0xff4157),
+        danger: pen(0xff4157),
+        border: ui.tokens.PackedColor.hex(0x3a3a3a),
         ..tui.Theme.dark(depth)
     }
 }
 
-/// The bar is ruby while normal; the figures light up too once it is high, so the state never
-/// depends on telling two reds apart. They are written into the bar's right end, so the bar is
-/// two pieces of one text: the filled one and the rest.
+/// Black on ruby, as the website marks what matters.
+priv fn badge(th: tui.Theme) -> tui.TextOptions {
+    tui.TextOptions { background: th.accent.foreground, foreground: th.base, bold: true }
+}
+
+/// From 75% the label becomes a badge, and from 90% the bar is lighter too. The figures are
+/// written into the bar's right end, over its filled part or over the hatched rest.
 priv fn bar(mut v: tui.View<Msg>, label: str, used: u64, total: u64) {
     let th = v.theme()
-    let pm = permille(used, total)
-    let high = pm >= 750
-    let color = if pm >= 900 { th.danger.foreground } else if high { th.warn.foreground } else { th.accent.foreground }
-    let figures = "${size(used)} / ${size(total)} "
+    let pm = permille(used, total).to_u64()
+    let figures = " ${size(used)} / ${size(total)} "
     // The label with its gap, and the padding on both sides, are not part of the bar.
-    let cells = std.u64.saturating_sub(v.width().to_u64(), 11)
-    let text = ""
-    for _ in 0..std.u64.saturating_sub(cells, figures.len()) { text.push(" ") }
-    text.push(figures)
-    let filled = std.num.min(cells, text.len()) * pm.to_u64() / 1000
+    let cells = std.num.max(std.u64.saturating_sub(v.width().to_u64(), 11), figures.len())
+    let blank = cells - figures.len()
+    let filled = cells * pm / 1000
+    let full = ""
+    let hatched = ""
+    for i in 0..blank { if i < filled { full.push(" ") } else { hatched.push("╱") } }
+    let over = std.u64.saturating_sub(filled, blank)
+    full.push(figures[0..over])
+    let fill = if pm >= 900 { th.danger.foreground } else { th.accent.foreground }
     v.row(.{ width: .Fill }) { mut v =>
-        v.text(label, .{ width: .fixed(9), bold: true })
-        v.text(text[0..filled], .{ background: color, foreground: if high { th.base } else { ui.tokens.PackedColor.hex(0xffffff) }, bold: true })
-        v.text(text[filled..], .{ background: th.border, foreground: if high { color } else { th.text.foreground }, bold: true })
+        v.text(label, if pm >= 750 { badge(th) } else { tui.TextOptions { bold: true } })
+        v.spacer(.fixed(9 - label.len().to_u16()), .fixed(1))
+        v.text(full, .{ background: fill, foreground: th.base, bold: true })
+        v.text(hatched, .{ foreground: th.border })
+        v.text(figures[over..], .{ foreground: th.text.foreground, bold: true })
     }
 }
 
@@ -986,12 +999,12 @@ priv fn trace(frame: u64, period: u64, width: u64) -> str {
 priv fn pressure_row(s: State, mut v: tui.View<Msg>) {
     let th = v.theme()
     v.row(.{ gap: 1, width: .Fill }) { mut v =>
-        v.text("Pressure", .{ width: .fixed(8), bold: true })
+        let high = s.pressure is .Some(q) && q.memory.some >= HIGH_PRESSURE
+        v.text("Pressure", if high { badge(th) } else { tui.TextOptions { bold: true } })
         let .Some(p) = s.pressure else {
             v.text("not available on this kernel", .{ foreground: th.quiet.foreground })
             return
         }
-        let high = p.memory.some >= HIGH_PRESSURE
         v.text("${decimal(p.memory.some)}/${decimal(p.memory.all)} memory", .{ bold: high, foreground: if high { th.warn.foreground } else { th.text.foreground } })
         // The kernel defines no "all waited" figure for the CPU of the whole machine.
         v.text("  ${decimal(p.disk.some)}/${decimal(p.disk.all)} disk   ${decimal(p.cpu.some)} CPU")

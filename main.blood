@@ -1,0 +1,1279 @@
+namespace bloodpressure
+
+const REFRESH_NS: u64 = 2_000_000_000
+const PULSE_CELLS: u64 = 24
+const FRAME_MS: u64 = 100
+const TOP_PROGRAMS: u64 = 5
+/// Rows a screen needs besides its table: status bar, memory bars, pressure, title, table header, error, hints.
+const CHROME_ROWS: u64 = 10
+/// How much of a transcript's end is searched for the model name.
+const TAIL_BYTES: u64 = 262_144
+/// Memory pressure (tenths of a percent of the last 10 s) from which closing an agent is suggested.
+const HIGH_PRESSURE: u64 = 100
+
+/// Shown by `?` and `bp --help`. Has to fit in 80 columns and 15 rows.
+const HELP: str = """
+Pressure   % of the last 10 seconds some/all programs had to wait; 0 is good
+Heartbeat  the longer programs wait, the faster it beats
+
+Tab        next screen: agents, ports, programs
+↑ ↓        move the selection
+x          park an idle Claude: close it, to be continued later
+           on a parked one: remove it from the list, keep the conversation
+Enter      copy the command that continues a parked agent
+m, c       sort programs by memory or by CPU
+r          refresh now, instead of every 2 seconds
+?          this help
+q          quit
+
+An agent is unknown until it has worked, or if two alike share a folder.
+"""
+
+pub struct Port {
+    scope: str
+    port: u64
+    process: str = ""
+    pid: u64
+    project: str = ""
+    rss_kb: u64 = 0
+}
+
+/// `ticks` is the CPU time used so far and `start` the start time since boot, both in 1/100 s.
+pub struct Proc { pid: u64, rss_kb: u64, name: str, ticks: u64 = 0, parent: u64 = 0, start: u64 = 0 }
+
+/// `cpu` is in tenths of a percent of one core, as `top` counts it.
+pub struct Program { name: str, count: u64, rss_kb: u64, cpu: u64 = 0 }
+
+/// What Claude Code writes about itself to `~/.claude/sessions/PID.json`. Undocumented, so every
+/// field is optional and a missing one only leaves the state unknown.
+@derive(std.Json)
+pub struct Session {
+    pid: u64 = 0
+    procStart: str = ""
+    sessionId: str = ""
+    cwd: str = ""
+    status: str = ""
+    statusUpdatedAt: u64 = 0
+    name: str = ""
+}
+
+/// A coding agent with everything it started. `state` is empty when the agent does not tell.
+pub struct Agent {
+    name: str
+    pid: u64
+    start: u64
+    rss_kb: u64 = 0
+    cpu: u64 = 0
+    state: str = ""
+    minutes: u64 = 0
+    session: str = ""
+    project: str = ""
+    model: str = ""
+    /// Length of the transcript when `model` was read from it, to skip unchanged ones.
+    transcript_len: u64 = 0
+    /// Session id and folder, which together find the conversation again.
+    id: str = ""
+    cwd: str = ""
+    /// Programs it started that are still running.
+    helpers: u64 = 0
+}
+
+/// An agent closed from here, kept in `~/.local/state/bloodpressure-parked.json` so that its
+/// conversation can be found again. `pid` and `start` name the closed process.
+@derive(std.Json)
+pub struct Parked {
+    id: str
+    cwd: str
+    name: str
+    session: str
+    model: str
+    pid: u64
+    start: u64
+    parked_at: u64
+}
+
+/// What a key asked for. `on_key` only notes it, `perform` does it.
+@derive(Copy, Eq)
+pub enum Request { Nothing, Park, Forget, Copy }
+
+/// Tenths of a percent of the last 10 seconds in which some, or all, programs waited for a resource.
+@derive(Copy, Eq)
+pub struct Stall { some: u64 = 0, all: u64 = 0 }
+
+/// The kernel's own pressure figures, written like a blood pressure: `12.6/3.0`.
+@derive(Copy)
+pub struct Pressure { memory: Stall = Stall {}, disk: Stall = Stall {}, cpu: Stall = Stall {} }
+
+@derive(Copy, Eq)
+pub enum Screen { Agents, Ports, Programs }
+
+@derive(Copy)
+pub struct Memory { total: u64 = 0, available: u64 = 0, swap_total: u64 = 0, swap_free: u64 = 0 }
+
+pub struct State {
+    ports: Vec<Port> = []
+    programs: Vec<Program> = []
+    memory: Memory = Memory {}
+    /// `.None` on a kernel without pressure information.
+    pressure: Option<Pressure> = .None
+    load: str = ""
+    error: str = ""
+    table: tui.kit.TableState = tui.kit.TableState {}
+    /// Tab steps through the screens.
+    screen: Screen = .Agents
+    agents: Vec<Agent> = []
+    agent_table: tui.kit.TableState = tui.kit.TableState {}
+    /// The agent the request is about, copied when the key was pressed: the list can reorder
+    /// between the question and the answer.
+    target: Option<Agent> = .None
+    asking: bool = false
+    help: bool = false
+    request: Request = .Nothing
+    notice: str = ""
+    program_table: tui.kit.TableState = tui.kit.TableState {}
+    by_cpu: bool = false
+    /// CPU ticks per pid at the last refresh, and when that was.
+    last_ticks: Map<u64, u64> = Map.new()
+    last_time: u64 = 0
+    view_rows: u64 = 1
+    next_refresh: u64 = 0
+    /// Socket owners from the last full scan, and the listening sockets they were scanned for.
+    owners: Map<str, u64> = Map.new()
+    scanned_for: str = ""
+}
+
+@derive(Copy)
+pub enum Msg { Unused }
+
+// --- parsing ---
+
+priv fn hex(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        n = n * 16 + (std.enc.hex_nibble(s.byte(i)) ?? { return 0 }).to_u64()
+    }
+    n
+}
+
+/// Who can reach a listening address. `/proc/net/tcp*` writes it as hex 32-bit words in host
+/// (little-endian) byte order: `0100007F` is 127.0.0.1.
+priv fn scope_of(addr: str) -> str {
+    let mapped = "0000000000000000FFFF0000"
+    if addr.starts_with(mapped) { return scope_of(addr[mapped.len()..].clone()) }
+    if addr == "00000000" || addr == "00000000000000000000000000000000" { return "all networks" }
+    if addr == "00000000000000000000000001000000" { return "local only" }
+    if addr.len() != 8 {
+        // Tailscale's IPv6 range is fd7a:115c:a1e0::/48.
+        return if addr.starts_with("5C117AFD") && addr[12..16] == "E0A1" { "tailscale" } else { "IPv6 address" }
+    }
+    let a = hex(addr[6..8].clone())
+    let b = hex(addr[4..6].clone())
+    if a == 127 { return "local only" }
+    if a == 100 && b >= 64 && b <= 127 { return "tailscale" }
+    "$a.$b.${hex(addr[2..4].clone())}.${hex(addr[0..2].clone())}"
+}
+
+/// Listening sockets from `/proc/net/tcp` or `tcp6`. `owners` maps a socket inode to its pid.
+/// IPv4 and IPv6 sockets of one server with the same scope become one row.
+priv fn parse_ports(text: str, owners: Map<str, u64>, mut out: Vec<Port>) {
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 10 || cols[3] != "0A" { continue }
+        let local = cols[1].split(":")
+        if local.len() != 2 { continue }
+        let port = hex(local[1])
+        let scope = scope_of(local[0])
+        let pid = owners.lookup(cols[9]) ?? 0
+        let seen = false
+        for p in out {
+            if p.port == port && p.pid == pid && p.scope == scope { seen = true }
+        }
+        if !seen { out.push(Port { scope, port, pid }) }
+    }
+}
+
+/// The text between `open` and the next `close` in `s`, or "" when either is missing.
+priv fn between(s: str, open: str, close: str) -> str {
+    let start = (s.find(open) ?? { return "" }) + open.len()
+    let end = s.find_from(close, start) ?? { return "" }
+    s[start..end].clone()
+}
+
+/// The inodes of the listening sockets, to notice when one opens or closes.
+priv fn listening(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() >= 10 && cols[3] == "0A" { out.push("${cols[9]} ") }
+    }
+    out
+}
+
+/// Parses `/proc/PID/stat`. The name is in parentheses and can itself contain spaces and `)`.
+priv fn parse_proc(text: str) -> Option<Proc> {
+    let open = text.find(" (") ?? { return .None }
+    let close = open
+    while (try text.find_from(") ", close + 1)).ok() is .Some(next) { close = next }
+    if close == open { return .None }
+    let rest = std.text.split_whitespace(text[close + 2..].clone())
+    if rest.len() < 22 { return .None }
+    .Some(Proc {
+        pid: std.num.parse_u64(text[0..open].clone()) ?? 0,
+        // shortcut: 4 KB pages, true on x86-64; read the page size if this ever runs on arm64.
+        rss_kb: (std.num.parse_u64(rest[21]) ?? 0) * 4,
+        name: text[open + 2..close].clone(),
+        ticks: (std.num.parse_u64(rest[11]) ?? 0) + (std.num.parse_u64(rest[12]) ?? 0),
+        parent: std.num.parse_u64(rest[1]) ?? 0,
+        start: std.num.parse_u64(rest[19]) ?? 0,
+    })
+}
+
+priv fn cpu_of(p: Proc, last: Map<u64, u64>, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 { return 0 }
+    std.u64.saturating_sub(p.ticks, last.lookup(p.pid) ?? 0) * 10_000 / elapsed_ms
+}
+
+/// Sums processes by program name, biggest memory first. `last` holds each pid's ticks
+/// `elapsed_ms` ago; a process not in it started since, so all its ticks are new.
+priv fn by_program(procs: Vec<Proc>, last: Map<u64, u64>, elapsed_ms: u64) -> Vec<Program> {
+    let out: Vec<Program> = []
+    let index: Map<str, u64> = Map.new()
+    for p in procs {
+        // Kernel threads own no memory and are not programs.
+        if p.rss_kb == 0 { continue }
+        let cpu = cpu_of(p, last, elapsed_ms)
+        if index.lookup(p.name) is .Some(i) {
+            out[i].count += 1
+            out[i].rss_kb += p.rss_kb
+            out[i].cpu += cpu
+        } else {
+            index.insert(p.name.clone(), out.len())
+            out.push(Program { name: p.name.clone(), count: 1, rss_kb: p.rss_kb, cpu })
+        }
+    }
+    out.sort_by { a, b => b.rss_kb.cmp(a.rss_kb) }
+    out
+}
+
+/// The order of the programs screen, as indexes into `programs` (which is sorted by memory).
+priv fn program_order(programs: Vec<Program>, by_cpu: bool) -> Vec<u64> {
+    let out = [i for i in 0..programs.len()]
+    if by_cpu {
+        out.sort_by { a, b =>
+            if programs[a].cpu == programs[b].cpu { a.cmp(b) } else { programs[b].cpu.cmp(programs[a].cpu) }
+        }
+    }
+    out
+}
+
+priv fn is_agent(name: str) -> bool {
+    match name {
+        "claude" | "codex" | "opencode" | "gemini" | "pi" | "agy" | "muse" => true
+        _ => false
+    }
+}
+
+/// Finds the agents and adds up what they and their child processes use. An agent started by
+/// another agent counts as a part of that one.
+priv fn find_agents(procs: Vec<Proc>, last: Map<u64, u64>, elapsed_ms: u64) -> Vec<Agent> {
+    let by_pid: Map<u64, u64> = Map.new()
+    for i in 0..procs.len() { by_pid.insert(procs[i].pid, i) }
+    let out: Vec<Agent> = []
+    let index: Map<u64, u64> = Map.new()
+    for p in procs {
+        // The topmost agent among `p` and its ancestors. The limit guards against a parent loop,
+        // possible because the processes are not all read at the same moment.
+        let root: Option<u64> = .None
+        let at = by_pid.lookup(p.pid)
+        for _ in 0..64 {
+            let .Some(i) = at else { break }
+            if is_agent(procs[i].name) { root = .Some(i) }
+            at = by_pid.lookup(procs[i].parent)
+        }
+        let .Some(r) = root else { continue }
+        let slot = index.lookup(procs[r].pid) ?? out.len()
+        if slot == out.len() {
+            index.insert(procs[r].pid, slot)
+            out.push(Agent { name: procs[r].name.clone(), pid: procs[r].pid, start: procs[r].start })
+        }
+        out[slot].rss_kb += p.rss_kb
+        out[slot].cpu += cpu_of(p, last, elapsed_ms)
+        // A process without memory has exited and only waits for its parent to notice.
+        if p.pid != out[slot].pid && p.rss_kb > 0 { out[slot].helpers += 1 }
+    }
+    out
+}
+
+/// Adds the state an agent wrote about itself. A file left by an earlier process with the same
+/// pid has another start time and is ignored.
+priv fn apply_session(mut a: Agent, s: Session, now_ms: u64) {
+    if s.pid != a.pid || s.procStart != "${a.start}" { return }
+    a.state = if s.status == "busy" { "working" } else { s.status.clone() }
+    a.minutes = std.u64.saturating_sub(now_ms, s.statusUpdatedAt) / 60_000
+    a.session = s.name.clone()
+    a.id = s.sessionId.clone()
+    a.cwd = s.cwd.clone()
+}
+
+/// What an agent's own records say: whether it works, and since when (ms since 1970).
+@derive(Copy, Eq)
+pub struct Activity { working: bool, since: u64 }
+
+priv fn last_at(text: str, what: str) -> Option<u64> { (try std.text.rfind(text, what)).ok() }
+
+priv fn time_ms(text: str) -> u64 {
+    let t = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => { return 0 } }
+    t.ns.to_u64() / 1_000_000
+}
+
+/// The time on the log line that holds position `at`.
+priv fn line_time(log: str, at: u64) -> u64 {
+    let from = std.text.rfind(log[0..at].clone(), "\n") ?? 0
+    time_ms(between(log[from..].clone(), "\"timestamp\":\"", "\""))
+}
+
+/// Codex logs the start and the end of every task. In a message's text the quotes are escaped.
+/// `.None` when nothing was asked yet; `cut` tells that only the end of a longer log was read.
+priv fn codex_activity(log: str, cut: bool) -> Option<Activity> {
+    let begun = last_at(log, "\"payload\":{\"type\":\"task_started\"")
+    let ended: Option<u64> = .None
+    for end in ["task_complete", "turn_aborted"] {
+        if last_at(log, "\"payload\":{\"type\":\"$end\"") is .Some(at) {
+            if at >= (ended ?? 0) { ended = .Some(at) }
+        }
+    }
+    if ended is .Some(e) {
+        if e > (begun ?? 0) { return .Some(Activity { working: false, since: line_time(log, e) }) }
+    }
+    if begun is .Some(b) { return .Some(Activity { working: true, since: line_time(log, b) }) }
+    if cut { .Some(Activity { working: true, since: 0 }) } else { .None }
+}
+
+/// Pi logs messages: it is done when the last one is an answer that asks for no tool.
+priv fn pi_activity(log: str) -> Option<Activity> {
+    let key = "\"message\":{\"role\":\""
+    let at = std.text.rfind(log, key) ?? { return .None }
+    let last = log[at..].clone()
+    let reason = between(last, "\"stopReason\":\"", "\"")
+    if last.starts_with("${key}assistant") && reason.len() > 0 && reason != "toolUse" {
+        return .Some(Activity { working: false, since: line_time(log, at) })
+    }
+    let asked = last_at(log, "${key}user\"")
+    .Some(Activity { working: true, since: if asked is .Some(u) { line_time(log, u) } else { 0 } })
+}
+
+/// Muse logs the start and the end of every run, some records as JSON inside a JSON string.
+priv fn muse_activity(text: str, cut: bool) -> Option<Activity> {
+    let log = std.text.replace(text, "\\\"", "\"")
+    let begun = last_at(log, "\"event\":{\"kind\":\"started\",\"prompt\"")
+    let ended = last_at(log, "\"event\":{\"kind\":\"terminal\",\"terminal\"")
+    let at = std.num.max(begun ?? 0, ended ?? 0)
+    if at == 0 { return if cut { .Some(Activity { working: true, since: 0 }) } else { .None } }
+    let stamp = "\"recorded_at\":"
+    let since = if last_at(log[0..at].clone(), stamp) is .Some(t) {
+        (std.num.parse_u64(between(log[t..].clone(), stamp, ",")) ?? 0) / 1000
+    } else { 0 }
+    .Some(Activity { working: at == (begun ?? 0), since })
+}
+
+/// The answer of `ask`: `1` or `0` for working, and since when.
+priv fn row_activity(row: str) -> Option<Activity> {
+    let cols = std.text.split_whitespace(row)
+    if cols.len() != 2 { return .None }
+    .Some(Activity { working: cols[0] == "1", since: std.num.parse_u64(cols[1]) ?? 0 })
+}
+
+/// An agent can have several logs open, one for each sub-agent: it works if any of them does.
+priv fn busiest(a: Option<Activity>, b: Option<Activity>) -> Option<Activity> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if x.working != y.working { return if x.working { a } else { b } }
+    if x.since >= y.since { a } else { b }
+}
+
+/// The parked list without the conversations that run again in another process.
+priv fn still_parked(parked: Vec<Parked>, agents: Vec<Agent>) -> Vec<Parked> {
+    let out: Vec<Parked> = []
+    for p in parked {
+        let resumed = false
+        for a in agents {
+            if a.id == p.id && !(a.pid == p.pid && a.start == p.start) { resumed = true }
+        }
+        if !resumed { out.push(copy_parked(p)) }
+    }
+    out
+}
+
+priv fn copy_parked(p: Parked) -> Parked {
+    Parked {
+        id: p.id.clone(), cwd: p.cwd.clone(), name: p.name.clone(), session: p.session.clone(),
+        model: p.model.clone(), pid: p.pid, start: p.start, parked_at: p.parked_at,
+    }
+}
+
+/// Adds the parked agents to the list, except one whose process is still on its way out.
+priv fn add_parked(mut agents: Vec<Agent>, parked: Vec<Parked>, home: str, now_ms: u64) {
+    let running = agents.len()
+    for p in parked {
+        let exiting = false
+        for i in 0..running {
+            if agents[i].pid == p.pid && agents[i].start == p.start { exiting = true }
+        }
+        if exiting { continue }
+        agents.push(Agent {
+            name: p.name.clone(), pid: 0, start: 0, state: "parked",
+            minutes: std.u64.saturating_sub(now_ms, p.parked_at) / 60_000,
+            session: p.session.clone(), project: project_of(p.cwd, home), model: p.model.clone(),
+            id: p.id.clone(), cwd: p.cwd.clone(),
+        })
+    }
+}
+
+/// Session ids go into a shell command unquoted, so only letters, digits and `-` are accepted.
+priv fn safe_id(id: str) -> bool {
+    for c in id.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+        if !plain { return false }
+    }
+    id.len() > 0 && !id.starts_with("-")
+}
+
+/// The shell command that continues a conversation. Claude Code finds it only from its folder.
+priv fn resume_command(a: Agent) -> str {
+    "cd '${std.text.replace(a.cwd, "'", "'\\''")}' && claude --resume ${a.id}"
+}
+
+/// The model of the last answer in a piece of a Claude Code transcript, without `claude-`.
+/// The quotes make it safe: inside a message's text they would be escaped.
+priv fn last_model(tail: str) -> str {
+    let key = "\"message\":{\"model\":\""
+    let end = tail.len()
+    loop {
+        let at = std.text.rfind(tail[0..end].clone(), key) ?? { return "" }
+        let from = at + key.len()
+        let to = tail.find_from("\"", from) ?? { return "" }
+        // Messages Claude Code writes itself carry the model `<synthetic>`.
+        if !tail[from..to].starts_with("<") {
+            let prefix = if tail[from..to].starts_with("claude-") { "claude-".len() } else { 0 }
+            return tail[from + prefix..to].clone()
+        }
+        end = at
+    }
+}
+
+/// Claude Code keeps transcripts in a folder named after the working directory, with everything
+/// but letters and digits turned into `-`.
+priv fn transcript_path(home: str, s: Session) -> str {
+    let dir = ""
+    for c in s.cwd.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        std.text.push_char(mut dir, std.text.Char(if plain { c } else { '-' }))
+    }
+    "$home/.claude/projects/$dir/${s.sessionId}.jsonl"
+}
+
+/// Parses `/proc/pressure/*`: `some avg10=1.23 avg60=...` and a `full` line.
+priv fn parse_stall(text: str) -> Stall {
+    let out = Stall {}
+    for line in text.lines() {
+        // Always two decimals: without the point it is hundredths of a percent.
+        let value = (std.num.parse_u64(std.text.replace(between(line, "avg10=", " "), ".", "")) ?? 0) / 10
+        if line.starts_with("some") { out.some = value }
+        if line.starts_with("full") { out.all = value }
+    }
+    out
+}
+
+/// Which idle agent to close when programs are waiting for memory: the one that frees the most.
+priv fn advice(agents: Vec<Agent>, memory: Stall) -> str {
+    if memory.some < HIGH_PRESSURE { return "" }
+    let best: Option<u64> = .None
+    for i in 0..agents.len() {
+        // Only Claude Code can be parked.
+        if agents[i].state != "idle" || agents[i].name != "claude" { continue }
+        let better = if best is .Some(b) { agents[i].rss_kb > agents[b].rss_kb } else { true }
+        if better { best = .Some(i) }
+    }
+    let .Some(b) = best else { return "Memory is short, and no Claude is idle" }
+    "Memory is short: park ${agents[b].name} in ${agents[b].project} to free ${size(agents[b].rss_kb)}"
+}
+
+/// What can be closed comes first: idle agents, longest idle on top, then unknown, then working.
+priv fn sort_agents(mut agents: Vec<Agent>) {
+    agents.sort_by { a, b =>
+        let ra = agent_rank(a.state)
+        let rb = agent_rank(b.state)
+        if ra == rb { b.minutes.cmp(a.minutes) } else { ra.cmp(rb) }
+    }
+}
+
+priv fn agent_rank(state: str) -> u64 {
+    match state {
+        "idle" => 0
+        "working" => 2
+        "parked" => 3
+        _ => 1
+    }
+}
+
+priv fn duration(minutes: u64) -> str {
+    if minutes < 60 { return "$minutes min" }
+    if minutes < 48 * 60 { return "${minutes / 60} h" }
+    "${minutes / 1440} days"
+}
+
+priv fn parse_memory(text: str) -> Memory {
+    let m = Memory {}
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() < 2 { continue }
+        let kb = std.num.parse_u64(cols[1]) ?? 0
+        if cols[0] == "MemTotal:" { m.total = kb }
+        if cols[0] == "MemAvailable:" { m.available = kb }
+        if cols[0] == "SwapTotal:" { m.swap_total = kb }
+        if cols[0] == "SwapFree:" { m.swap_free = kb }
+    }
+    m
+}
+
+/// Shortens a working directory: `~/projects/x/web` is `x/web`, the rest of home is `~/...`.
+priv fn project_of(cwd: str, home: str) -> str {
+    if home.len() > 0 && cwd == home { return "~" }
+    let projects = "$home/projects/"
+    if cwd.starts_with(projects) { return cwd[projects.len()..].clone() }
+    if home.len() > 0 && cwd.starts_with("$home/") { return "~${cwd[home.len()..]}" }
+    cwd.clone()
+}
+
+/// Known processes first (they are the user's), then by port.
+priv fn sort_ports(mut ports: Vec<Port>) {
+    ports.sort_by { a, b =>
+        if (a.pid == 0) != (b.pid == 0) {
+            if a.pid == 0 { .Greater } else { .Less }
+        } else {
+            a.port.cmp(b.port)
+        }
+    }
+}
+
+priv fn size(kb: u64) -> str {
+    if kb < 1_048_576 { return "${kb / 1024} MB" }
+    let tenths = kb * 10 / 1_048_576
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+priv fn decimal(tenths: u64) -> str { "${tenths / 10}.${tenths % 10}" }
+
+priv fn percent(tenths: u64) -> str { "${decimal(tenths)}%" }
+
+priv fn permille(used: u64, total: u64) -> u16 {
+    if total == 0 { 0 } else { (used * 1000 / total).to_u16() }
+}
+
+// --- collecting ---
+
+/// The pid of every process, from the numeric names in `/proc`.
+priv fn pids() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("/proc")? {
+        if (std.num.parse_u64(e.name) ?? 0) > 0 { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// Socket inode to pid, for the processes this user may inspect.
+priv fn socket_owners(pids: Vec<str>) -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new()
+    for pid in pids {
+        let id = std.num.parse_u64(pid) ?? 0
+        for fd in std.sys.Fs.list("/proc/$pid/fd") ?? [] {
+            let link = std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}") ?? ""
+            if link.starts_with("socket:[") { out.insert(link[8..link.len() - 1].clone(), id) }
+        }
+    }
+    out
+}
+
+/// The end of a log, and whether something before it was left out.
+priv fn log_end(path: str) -> (str, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = std.sys.Fs.stat(path)?.len
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let tail = std.bytes.Bytes.new()
+    std.sys.Fs.read_at(fd, std.u64.saturating_sub(len, TAIL_BYTES), TAIL_BYTES, mut tail)?
+    (std.text.from_utf8_lossy(tail.view_of()), len > TAIL_BYTES)
+}
+
+/// Codex and Muse keep the log of their conversation open, which ties it to the process.
+priv fn open_log_activity(pid: u64) -> Option<Activity> needs { std.sys.Fs } {
+    let out: Option<Activity> = .None
+    for fd in std.sys.Fs.list("/proc/$pid/fd") ?? [] {
+        let path = std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}") ?? ""
+        let codex = path.contains("/sessions/") && path.contains("/rollout-") && path.ends_with(".jsonl")
+        let muse = path.contains("/muse/sessions/") && path.ends_with("/session.jsonl")
+        if !codex && !muse { continue }
+        if (try log_end(path)).ok() is .Some(read) {
+            let (log, cut) = read
+            out = busiest(out, if codex { codex_activity(log, cut) } else { muse_activity(log, cut) })
+        }
+    }
+    out
+}
+
+/// Pi's newest log for the folder, if written since the process started at `started`.
+priv fn pi_log_activity(home: str, cwd: str, started: u64) -> Option<Activity> needs { std.sys.Fs } {
+    let dir = "$home/.pi/agent/sessions/-${std.text.replace(std.text.replace(cwd, "/", "-"), ":", "-")}--"
+    let newest = ""
+    let time: u64 = started
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if (try std.sys.Fs.stat("$dir/${e.name}")).ok() is .Some(info) {
+            let modified = info.modified.ns.to_u64() / 1_000_000
+            if e.name.ends_with(".jsonl") && modified >= time {
+                time = modified
+                newest = "$dir/${e.name}"
+            }
+        }
+    }
+    if newest.len() == 0 { return .None }
+    if (try log_end(newest)).ok() is .Some(read) { return pi_activity(read.0) }
+    .None
+}
+
+/// Asks an agent's SQLite database; `.None` also without the `sqlite3` program.
+priv fn ask(db: str, sql: str) -> Option<Activity> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(db) ?? false) { return .None }
+    let cmd = std.sys.Command {
+        program: "sqlite3", args: ["-readonly", "-batch", "-init", "/dev/null", "-separator", " ", db.clone(), sql.clone()], cwd: "",
+        stdout: .Capture, stderr: .Null, timeout_ns: 500_000_000,
+    }
+    if (try std.sys.Process.run(cmd)).ok() is .Some(out) { row_activity(out.stdout) } else { .None }
+}
+
+/// The state of an agent other than Claude Code. `pids`: its process and the children of the same
+/// name, as Muse does its work in one. `alone`: no other one like it runs in `cwd`,
+/// so what was written there since it started is its own.
+priv fn other_activity(name: str, pids: Vec<u64>, home: str, cwd: str, started: u64, alone: bool) -> Option<Activity> needs { std.sys.Fs, std.sys.Process } {
+    if name == "codex" || name == "muse" {
+        let out: Option<Activity> = .None
+        for pid in pids { out = busiest(out, open_log_activity(pid)) }
+        return out
+    }
+    if !alone { return .None }
+    let quoted = std.text.replace(cwd, "'", "''")
+    match name {
+        "pi" => pi_log_activity(home, cwd, started)
+        "opencode" => ask("$home/.local/share/opencode/opencode.db", "select ifnull(time_busy,0) > ifnull(time_idle,0), max(ifnull(time_busy,0), ifnull(time_idle,0)) as t from session_v2 where parent_id is null and directory = '$quoted' and t >= $started order by t desc limit 1")
+        "agy" => ask("$home/.gemini/antigravity-cli/conversation_summaries.db", "select status <> 'CASCADE_RUN_STATUS_IDLE', cast(strftime('%s', last_modified_time) as integer) * 1000 as t from conversation_summaries where instr(workspace_uris, '\"file://$quoted\"') > 0 and t >= $started order by t desc limit 1")
+        _ => .None
+    }
+}
+
+/// Fills in the agent's model from the end of its transcript, reading only when it has grown.
+priv fn read_model(mut a: Agent, path: str, before: Vec<Agent>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = std.sys.Fs.stat(path)?.len
+    for old in before {
+        if old.pid == a.pid && old.start == a.start {
+            a.model = old.model.clone()
+            a.transcript_len = old.transcript_len
+        }
+    }
+    if len == a.transcript_len { return }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let tail = std.bytes.Bytes.new()
+    std.sys.Fs.read_at(fd, std.u64.saturating_sub(len, TAIL_BYTES), TAIL_BYTES, mut tail)?
+    let model = last_model(std.text.from_utf8_lossy(tail.view_of()))
+    // Not in the tail after a very long tool result: the earlier answer still holds.
+    if model.len() > 0 { a.model = move model }
+    a.transcript_len = len
+}
+
+priv fn parked_path(home: str) -> str { "$home/.local/state/bloodpressure-parked.json" }
+
+priv fn load_parked(home: str) -> Vec<Parked> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(parked_path(home))? { return [] }
+    std.json.decode<Vec<Parked>>(std.sys.Fs.read_text(parked_path(home))?)?
+}
+
+priv fn save_parked(home: str, parked: Vec<Parked>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(parked_path(home), std.bytes.of_str(std.json.encode(parked)).view_of())?
+}
+
+/// Waits until no other instance is changing the parked list; closing the descriptor lets the next
+/// one in. A file of its own, because saving replaces the list's file.
+priv fn lock_parked(home: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("${parked_path(home)}.lock", .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    fd
+}
+
+/// The parked list, after removing the conversations that run again from it.
+priv fn current_parked(home: str, agents: Vec<Agent>) -> Vec<Parked> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let saved = load_parked(home)?
+    let parked = still_parked(saved, agents)
+    if parked.len() == saved.len() { return parked }
+    let lock = lock_parked(home)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Read again: another instance may have changed it before the lock.
+    let latest = still_parked(load_parked(home)?, agents)
+    save_parked(home, latest)?
+    latest
+}
+
+/// Closes an idle agent after writing down how to continue it. Returns what to tell the user.
+priv fn park(a: Agent) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    // Before the checks, so that an agent another instance is parking is seen as closed.
+    let lock = lock_parked(home)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Look again: since the question it may have started working, exited or been replaced.
+    let session = std.json.decode<Session>(std.sys.Fs.read_text("$home/.claude/sessions/${a.pid}.json")?)?
+    let .Some(proc) = parse_proc(std.sys.Fs.read_text("/proc/${a.pid}/stat")?) else { return "Not parked: it has exited" }
+    let same = proc.start == a.start && session.procStart == "${a.start}" && session.sessionId == a.id
+    if !same || session.status != "idle" { return "Not parked: it is no longer idle" }
+    let before = load_parked(home)?
+    let parked = without(before, a.id)
+    parked.push(Parked {
+        id: a.id.clone(), cwd: a.cwd.clone(), name: a.name.clone(), session: a.session.clone(),
+        model: a.model.clone(), pid: a.pid, start: a.start,
+        parked_at: std.sys.Clock.wall().ns.to_u64() / 1_000_000,
+    })
+    // Saved first, so that a closed agent can always be found again.
+    save_parked(home, parked)?
+    std.sys.Process.kill(a.pid, std.sys.Signal.Term.number()) catch {
+        std.os.Errno { code } => {
+            save_parked(home, before)?
+            return "Not parked: the system refused (error $code)"
+        }
+    }
+    "Parked ${a.project}. Select it and press Enter for the command that continues it"
+}
+
+priv fn without(parked: Vec<Parked>, id: str) -> Vec<Parked> { [copy_parked(p) for p in parked if p.id != id] }
+
+priv fn forget(a: Agent) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let lock = lock_parked(home)?
+    defer std.sys.Fs.close_quiet(move lock)
+    save_parked(home, without(load_parked(home)?, a.id))?
+    "Removed from the list. Still there with: ${resume_command(a)}"
+}
+
+/// Puts the command on the clipboard, and always shows it in case there is no clipboard.
+priv fn copy_command(a: Agent) -> str needs { std.sys.Process } {
+    let text = resume_command(a)
+    // wl-copy stays in the background to serve the clipboard, so its output must not be awaited.
+    let cmd = std.sys.Command {
+        program: "wl-copy", args: ["--", text.clone()], cwd: "",
+        stdout: .Null, stderr: .Null, timeout_ns: 2_000_000_000,
+    }
+    if (try std.sys.Process.run(cmd)).ok() is .Some(_) { "Copied: $text" } else { "Run: $text" }
+}
+
+/// Carries out what the last key asked for.
+priv fn perform(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let request = s.request
+    s.request = .Nothing
+    if request == .Nothing { return }
+    let .Some(a) = s.target else { return }
+    let notice = match request {
+        .Park => park(a) catch {
+            std.sys.IoError { path, .. } => "Not parked: could not use $path"
+            std.Malformed { .. } | std.json.Bad { .. } => "Not parked: unreadable session or parked list"
+        }
+        .Forget => forget(a) catch {
+            std.sys.IoError { path, .. } => "Not removed: could not use $path"
+            std.Malformed { .. } | std.json.Bad { .. } => "Not removed: unreadable parked list"
+        }
+        .Copy => copy_command(a)
+        .Nothing => ""
+    }
+    s.notice = move notice
+    s.next_refresh = 0
+}
+
+priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let ids = pids()?
+    let tcp = std.sys.Fs.read_text("/proc/net/tcp")?
+    // Missing when IPv6 is disabled.
+    let tcp6 = std.sys.Fs.read_text("/proc/net/tcp6") ?? ""
+    let procs: Vec<Proc> = []
+    for pid in ids {
+        // A process can exit at any point during the scan; it is then left out.
+        if parse_proc(std.sys.Fs.read_text("/proc/$pid/stat") ?? "") is .Some(p) { procs.push(p.clone()) }
+    }
+    // Reading every open file of every process is the slow part, so only do it when a listening
+    // socket opened or closed, or an owner exited and left its socket to another process.
+    let sockets = "${listening(tcp)}${listening(tcp6)}"
+    let owner_gone = false
+    for p in s.ports {
+        if p.pid == 0 { continue }
+        let alive = false
+        for q in procs { if q.pid == p.pid { alive = true } }
+        if !alive { owner_gone = true }
+    }
+    if owner_gone || sockets != s.scanned_for {
+        s.owners = socket_owners(ids)
+        s.scanned_for = move sockets
+    }
+    let ports: Vec<Port> = []
+    parse_ports(tcp, s.owners, mut ports)
+    parse_ports(tcp6, s.owners, mut ports)
+    let memory = parse_memory(std.sys.Fs.read_text("/proc/meminfo")?)
+    let load = std.text.split_whitespace(std.sys.Fs.read_text("/proc/loadavg")?)
+    for p in mut ports {
+        if p.pid == 0 { continue }
+        for q in procs {
+            if q.pid == p.pid {
+                p.rss_kb = q.rss_kb
+                p.process = q.name.clone()
+            }
+        }
+        p.project = project_of(std.sys.Fs.read_link("/proc/${p.pid}/cwd") ?? "", home)
+    }
+    sort_ports(mut ports)
+    s.ports = move ports
+    let now = std.perf.now_ns()
+    // On the first refresh there is nothing to compare with, so CPU stays 0.
+    let elapsed_ms = if s.last_time == 0 { 0 } else { (now - s.last_time) / 1_000_000 }
+    s.programs = by_program(procs, s.last_ticks, elapsed_ms)
+    let agents = find_agents(procs, s.last_ticks, elapsed_ms)
+    let wall = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let folders = [std.sys.Fs.read_link("/proc/${a.pid}/cwd") ?? "" for a in agents]
+    let kinds = [a.name.clone() for a in agents]
+    let boot = (std.num.parse_u64(between(std.sys.Fs.read_text("/proc/stat")?, "btime ", "\n")) ?? 0) * 1000
+    let n: u64 = 0
+    for a in mut agents {
+        let cwd = folders[n].clone()
+        n += 1
+        a.project = project_of(cwd, home)
+        if a.name != "claude" {
+            // OpenCode's background server; the work belongs to the windows connected to it.
+            if (std.sys.Fs.read_text("/proc/${a.pid}/cmdline") ?? "").contains("\0serve\0") {
+                a.state = "server"
+                continue
+            }
+            let alike: u64 = 0
+            for i in 0..kinds.len() { if kinds[i] == a.name && folders[i] == cwd { alike += 1 } }
+            let own = [p.pid for p in procs if p.pid == a.pid || (p.parent == a.pid && p.name == a.name)]
+            if other_activity(a.name, own, home, cwd, boot + a.start * 10, alike == 1) is .Some(found) {
+                a.state = if found.working { "working" } else { "idle" }
+                a.minutes = if found.since == 0 { 0 } else { std.u64.saturating_sub(wall, found.since) / 60_000 }
+            }
+            continue
+        }
+        let text = std.sys.Fs.read_text("$home/.claude/sessions/${a.pid}.json") ?? ""
+        if (try std.json.decode<Session>(text)).ok() is .Some(session) {
+            apply_session(mut a, session, wall)
+            // No transcript before the first message; the model then stays empty.
+            if a.state.len() > 0 { read_model(mut a, transcript_path(home, session), s.agents) ?? () }
+        }
+    }
+    let parked = current_parked(home, agents) catch {
+        std.sys.IoError { path, .. } => {
+            s.error = "Could not use $path"
+            []
+        }
+        std.Malformed { .. } | std.json.Bad { .. } => {
+            s.error = "Unreadable parked list: ${parked_path(home)}"
+            []
+        }
+    }
+    add_parked(mut agents, parked, home, wall)
+    sort_agents(mut agents)
+    s.agents = move agents
+    s.last_time = now
+    s.last_ticks = Map.new()
+    for p in procs { s.last_ticks.insert(p.pid, p.ticks) }
+    s.memory = memory
+    s.pressure = if std.sys.Fs.exists("/proc/pressure/memory")? {
+        .Some(Pressure {
+            memory: parse_stall(std.sys.Fs.read_text("/proc/pressure/memory")?),
+            disk: parse_stall(std.sys.Fs.read_text("/proc/pressure/io")?),
+            cpu: parse_stall(std.sys.Fs.read_text("/proc/pressure/cpu")?),
+        })
+    } else { .None }
+    s.load = if load.len() >= 3 { "${load[0]}  ${load[1]}  ${load[2]}" } else { "" }
+}
+
+/// Refreshes when due. A failed refresh keeps the last data and shows the error.
+priv fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if std.perf.now_ns() < s.next_refresh { return }
+    s.error = ""
+    collect(mut s) catch {
+        std.sys.IoError { path, .. } => { s.error = "Could not read: $path" }
+        std.Malformed { .. } => { s.error = "Unreadable data under /proc" }
+    }
+    s.next_refresh = std.perf.now_ns() + REFRESH_NS
+}
+
+// --- screen ---
+
+/// Blood's own reds, from its logo and website, on its near-black background.
+priv fn blood_theme(depth: terminal.ColorDepth) -> tui.Theme {
+    let ruby = tui.InkPen { foreground: tui.Color.hex(0xdc1f3a) }
+    tui.Theme {
+        base: tui.Color.hex(0x0c0c0c),
+        raised: tui.Color.hex(0x1c1013),
+        selected: tui.Color.hex(0x4a0d18),
+        title: tui.InkPen { foreground: tui.Color.hex(0xff4157) },
+        accent: ruby,
+        danger: tui.InkPen { foreground: tui.Color.hex(0xff4157) },
+        border: tui.Color.hex(0x3a2025),
+        ..tui.Theme.dark(depth)
+    }
+}
+
+/// The bar is ruby while normal; the figures light up too once it is high, so the state never
+/// depends on telling two reds apart. They are written into the bar's right end, so the bar is
+/// two pieces of one text: the filled one and the rest.
+priv fn bar(mut v: tui.View<Msg>, label: str, used: u64, total: u64) {
+    let th = v.theme()
+    let pm = permille(used, total)
+    let high = pm >= 750
+    let color = if pm >= 900 { th.danger.foreground } else if high { th.warn.foreground } else { th.accent.foreground }
+    let figures = "${size(used)} / ${size(total)} "
+    // The label with its gap, and the padding on both sides, are not part of the bar.
+    let cells = std.u64.saturating_sub(v.width().to_u64(), 11)
+    let text = ""
+    for _ in 0..std.u64.saturating_sub(cells, figures.len()) { text.push(" ") }
+    text.push(figures)
+    let filled = std.num.min(cells, text.len()) * pm.to_u64() / 1000
+    v.row(.{ width: .Fill }) { mut v =>
+        v.text(label, .{ width: .fixed(9), bold: true })
+        v.text(text[0..filled], .{ background: color, foreground: if high { th.base } else { tui.Color.hex(0xffffff) }, bold: true })
+        v.text(text[filled..], .{ background: th.border, foreground: if high { color } else { th.text.foreground }, bold: true })
+    }
+}
+
+/// Frames between two heartbeats: 12 (50 a minute) at rest, down to 6 (100 a minute) from 30% pressure.
+/// Whichever of memory, disk and CPU is waited for most sets the pace.
+priv fn beat_period(p: Pressure) -> u64 {
+    let most = std.num.max(p.memory.some, std.num.max(p.disk.some, p.cpu.some))
+    12 - std.num.min(most, 300) / 50
+}
+
+/// A heart monitor's trace, `width` cells wide, moving left by one cell per frame.
+priv fn trace(frame: u64, period: u64, width: u64) -> str {
+    let out = ""
+    for i in 0..width {
+        out.push(match (frame + i) % period {
+            0 => "▂"
+            1 => "▁"
+            2 => "█"
+            3 => "▁"
+            4 => "▃"
+            _ => "▁"
+        })
+    }
+    out
+}
+
+priv fn pressure_row(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(.{ gap: 1, width: .Fill }) { mut v =>
+        v.text("Pressure", .{ width: .fixed(8), bold: true })
+        let .Some(p) = s.pressure else {
+            v.text("not available on this kernel", .{ foreground: th.quiet.foreground })
+            return
+        }
+        let high = p.memory.some >= HIGH_PRESSURE
+        v.text("${decimal(p.memory.some)}/${decimal(p.memory.all)} memory", .{ bold: high, foreground: if high { th.warn.foreground } else { th.text.foreground } })
+        // The kernel defines no "all waited" figure for the CPU of the whole machine.
+        v.text("  ${decimal(p.disk.some)}/${decimal(p.disk.all)} disk   ${decimal(p.cpu.some)} CPU")
+        if high {
+            v.text("  ${advice(s.agents, p.memory)}", .{ bold: true, foreground: th.warn.foreground })
+        } else {
+            v.text("  % of time some/all waited", .{ foreground: th.quiet.foreground })
+        }
+    }
+}
+
+priv fn columns() -> Vec<tui.kit.TableCol> {
+    [
+        tui.kit.TableCol { title: "Port", width: .fixed(6), align: .End },
+        tui.kit.TableCol { title: "Reachable", width: .fixed(16) },
+        tui.kit.TableCol { title: "Process", width: .fixed(18) },
+        tui.kit.TableCol { title: "PID", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "Memory", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "Project / folder", width: .Fill },
+    ]
+}
+
+priv fn draw_ports(mut s: State, mut v: tui.View<Msg>, rows: u64) {
+    let th = v.theme()
+    // The top programs, their title and an empty line sit above this table.
+    s.view_rows = std.num.max(std.u64.saturating_sub(rows, TOP_PROGRAMS + 2), 1)
+    s.table.clamp(s.ports.len(), s.view_rows)
+    v.text(" Top memory by program", .{ bold: true, foreground: th.title.foreground })
+    for i in 0..std.num.min(TOP_PROGRAMS, s.programs.len()) {
+        v.row(.{ gap: 1, padding: .x(1) }) { mut v =>
+            v.text(size(s.programs[i].rss_kb), .{ width: .fixed(8), align: .End })
+            v.text("${s.programs[i].name} (${s.programs[i].count})")
+        }
+    }
+    v.text("")
+    v.text(" Listening ports: ${s.ports.len()}", .{ bold: true, foreground: th.title.foreground })
+    let cols = columns()
+    tui.kit.table_header(mut v, "head", cols, s.table, 1)
+    let (first, end) = s.table.visible_bounds(s.ports.len(), s.view_rows)
+    for i in first..end {
+        tui.kit.table_row(mut v, i, i == s.table.selected, 1) { mut v =>
+            let known = s.ports[i].pid != 0
+            let ink = if known { th.text } else { th.quiet }
+            let warn = s.ports[i].scope == "all networks"
+            tui.kit.table_cell(mut v, "${s.ports[i].port}", cols[0], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, s.ports[i].scope, cols[1], if warn { th.warn.foreground } else { ink.foreground }, ink.attributes)
+            tui.kit.table_cell(mut v, if known { s.ports[i].process.clone() } else { "other user" }, cols[2], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, if known { "${s.ports[i].pid}" } else { "" }, cols[3], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, if known { size(s.ports[i].rss_kb) } else { "" }, cols[4], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, s.ports[i].project, cols[5], ink.foreground, ink.attributes)
+        }
+    }
+}
+
+priv fn draw_programs(mut s: State, mut v: tui.View<Msg>, rows: u64) {
+    let th = v.theme()
+    s.view_rows = std.num.max(rows, 1)
+    s.program_table.clamp(s.programs.len(), s.view_rows)
+    s.program_table.sort = .Some(tui.kit.TableSort { col: if s.by_cpu { 1 } else { 0 } })
+    v.text(" Programs: ${s.programs.len()}", .{ bold: true, foreground: th.title.foreground })
+    let cols: Vec<tui.kit.TableCol> = [
+        tui.kit.TableCol { title: "Memory", width: .fixed(9), align: .End },
+        tui.kit.TableCol { title: "CPU", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "Count", width: .fixed(6), align: .End },
+        tui.kit.TableCol { title: "Program", width: .Fill },
+    ]
+    tui.kit.table_header(mut v, "programs", cols, s.program_table, 1)
+    let order = program_order(s.programs, s.by_cpu)
+    let (first, end) = s.program_table.visible_bounds(order.len(), s.view_rows)
+    for row in first..end {
+        let i = order[row]
+        tui.kit.table_row(mut v, row, row == s.program_table.selected, 1) { mut v =>
+            let ink = th.text
+            tui.kit.table_cell(mut v, size(s.programs[i].rss_kb), cols[0], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, percent(s.programs[i].cpu), cols[1], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, "${s.programs[i].count}", cols[2], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, s.programs[i].name, cols[3], ink.foreground, ink.attributes)
+        }
+    }
+}
+
+priv fn draw_agents(mut s: State, mut v: tui.View<Msg>, rows: u64) {
+    let th = v.theme()
+    s.view_rows = std.num.max(rows, 1)
+    s.agent_table.clamp(s.agents.len(), s.view_rows)
+    let idle: u64 = 0
+    let idle_kb: u64 = 0
+    let parked: u64 = 0
+    for a in s.agents {
+        if a.state == "parked" { parked += 1 }
+        if a.state == "idle" {
+            idle += 1
+            idle_kb += a.rss_kb
+        }
+    }
+    v.text(" AI agents: ${s.agents.len() - parked}, $idle idle using ${size(idle_kb)}${if parked > 0 { ", $parked parked" } else { "" }}", .{ bold: true, foreground: th.title.foreground })
+    let cols: Vec<tui.kit.TableCol> = [
+        tui.kit.TableCol { title: " State", width: .fixed(9) },
+        tui.kit.TableCol { title: "For", width: .fixed(7), align: .End },
+        tui.kit.TableCol { title: "Memory", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "CPU", width: .fixed(7), align: .End },
+        tui.kit.TableCol { title: "PID", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "Agent and model", width: .fixed(17) },
+        tui.kit.TableCol { title: "Project", width: .FillWeight(1) },
+    ]
+    let wide = v.width() >= 100
+    if wide { cols.push(tui.kit.TableCol { title: "Session", width: .FillWeight(2) }) }
+    tui.kit.table_header(mut v, "agents", cols, s.agent_table, 1)
+    let (first, end) = s.agent_table.visible_bounds(s.agents.len(), s.view_rows)
+    for i in first..end {
+        tui.kit.table_row(mut v, i, i == s.agent_table.selected, 1) { mut v =>
+            let known = s.agents[i].state.len() > 0
+            let running = s.agents[i].state != "parked"
+            let state_ink = if !running { th.quiet } else if s.agents[i].state == "idle" { th.warn } else if s.agents[i].state == "working" { th.ok } else { th.quiet }
+            let ink = th.text
+            tui.kit.table_cell(mut v, if known { " ${s.agents[i].state}" } else { " unknown" }, cols[0], state_ink.foreground, state_ink.attributes)
+            tui.kit.table_cell(mut v, if known && s.agents[i].state != "server" { duration(s.agents[i].minutes) } else { "" }, cols[1], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, if running { size(s.agents[i].rss_kb) } else { "" }, cols[2], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, if running { percent(s.agents[i].cpu) } else { "" }, cols[3], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, if running { "${s.agents[i].pid}" } else { "" }, cols[4], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, "${s.agents[i].name} ${s.agents[i].model}", cols[5], ink.foreground, ink.attributes)
+            tui.kit.table_cell(mut v, s.agents[i].project, cols[6], ink.foreground, ink.attributes)
+            if wide { tui.kit.table_cell(mut v, s.agents[i].session, cols[7], th.quiet.foreground, th.quiet.attributes) }
+        }
+    }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let rows = std.u64.saturating_sub(v.height().to_u64(), CHROME_ROWS)
+    v.col(.{ width: .Fill, height: .Fill, background: th.base }) { mut v =>
+        // No background of its own: Herdr paints a full-width top row's colour into the terminal's
+        // padding too, which made a coloured title look two rows high.
+        v.row(.{ width: .Fill, padding: .x(1) }) { mut v =>
+            let period = beat_period(s.pressure ?? Pressure {})
+            let frame = v.now() / (FRAME_MS * 1_000_000)
+            // The heart lights up while the spike enters the trace on the right.
+            let beat = (frame + PULSE_CELLS - 1) % period
+            // Drawn from braille dots: many fonts have a `♥` wider than one cell, which gets cut off.
+            v.text("⠺⡾⠂ ", .{ foreground: if beat >= 2 && beat <= 4 { th.danger.foreground } else { tui.Color.hex(0x7a1828) } })
+            v.text("Blood Pressure ", .{ bold: true })
+            v.text(trace(frame, period, PULSE_CELLS), .{ foreground: th.accent.foreground })
+            v.spacer(.Fill, .fixed(1))
+            v.text("Load: ${s.load}", .{ foreground: th.quiet.foreground })
+        }
+        v.col(.{ padding: .all(1), width: .Fill }) { mut v =>
+            bar(mut v, "Memory", std.u64.saturating_sub(s.memory.total, s.memory.available), s.memory.total)
+            bar(mut v, "Swap", std.u64.saturating_sub(s.memory.swap_total, s.memory.swap_free), s.memory.swap_total)
+            pressure_row(s, mut v)
+        }
+        if s.help {
+            v.row(.{ padding: .x(1) }) { mut v => v.text(HELP) }
+            v.spacer(.Fill, .Fill)
+            v.text(" any key closes this help", .{ foreground: th.quiet.foreground })
+            return
+        }
+        match s.screen {
+            .Ports => draw_ports(mut s, mut v, rows)
+            .Programs => draw_programs(mut s, mut v, rows)
+            .Agents => draw_agents(mut s, mut v, rows)
+        }
+        v.spacer(.Fill, .Fill)
+        if s.asking && s.target is .Some(a) {
+            let helpers = if a.helpers > 0 { ", which has ${a.helpers} ${if a.helpers == 1 { "program" } else { "programs" }} running" } else { "" }
+            v.text(" Close ${a.name} in ${a.project}$helpers? Frees ${size(a.rss_kb)}", .{ bold: true, foreground: th.warn.foreground })
+            v.text(" y close, can be continued later   any other key no", .{ foreground: th.quiet.foreground })
+            return
+        }
+        if s.error.len() > 0 || s.notice.len() == 0 {
+            v.text(" ${s.error}", .{ foreground: th.danger.foreground })
+        } else {
+            // Wrapped, so that a long command can still be selected whole.
+            v.text(s.notice, .{ width: .Fill, wrap: true })
+        }
+        let keys = match s.screen {
+            .Ports => "Tab programs"
+            .Programs => "Tab agents   m by memory   c by CPU"
+            .Agents => if s.agents.len() > 0 && s.agents[std.num.min(s.agent_table.selected, s.agents.len() - 1)].state == "parked" {
+                "Enter copy command   x forget   Tab ports"
+            } else { "x park   Tab ports" }
+        }
+        v.text(" $keys   ↑↓ move   ? help   q quit", .{ foreground: th.quiet.foreground })
+    }
+}
+
+pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    let .Key { kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    s.notice = ""
+    if s.help {
+        s.help = false
+        return .Redraw
+    }
+    if s.asking {
+        s.asking = false
+        if tui.matches_chord(tui.chord('y', 0), ev) { s.request = .Park }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
+    // Newer terminals also report the Shift that types it.
+    if tui.matches_chord(tui.chord('?', 0), ev) || tui.matches_chord(tui.chord('?', terminal.MOD_SHIFT), ev) {
+        s.help = true
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('r', 0), ev) {
+        s.next_refresh = 0
+        s.scanned_for = ""
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.screen = match s.screen {
+            .Agents => .Ports
+            .Ports => .Programs
+            .Programs => .Agents
+        }
+        return .Redraw
+    }
+    if s.screen == .Ports {
+        return if s.table.handle_key(ev, s.ports.len(), s.view_rows) { .Redraw } else { .None }
+    }
+    if s.screen == .Agents {
+        let x = tui.matches_chord(tui.chord('x', 0), ev)
+        let enter = tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev)
+        if (x || enter) && s.agent_table.selected < s.agents.len() {
+            choose(mut s, x)
+            return .Redraw
+        }
+        return if s.agent_table.handle_key(ev, s.agents.len(), s.view_rows) { .Redraw } else { .None }
+    }
+    let to_cpu = tui.matches_chord(tui.chord('c', 0), ev)
+    if to_cpu || tui.matches_chord(tui.chord('m', 0), ev) {
+        s.by_cpu = to_cpu
+        s.program_table.select(0, s.programs.len(), s.view_rows)
+        return .Redraw
+    }
+    if s.program_table.handle_key(ev, s.programs.len(), s.view_rows) { .Redraw } else { .None }
+}
+
+/// `x` or Enter on the selected agent.
+priv fn choose(mut s: State, x: bool) {
+    let i = s.agent_table.selected
+    let parked = s.agents[i].state == "parked"
+    if parked {
+        s.request = if x { .Forget } else { .Copy }
+    } else if !x {
+        return
+    } else if s.agents[i].state != "idle" || s.agents[i].name != "claude" {
+        s.notice = "Only an idle Claude can be parked"
+        return
+    } else if s.agents[i].transcript_len == 0 {
+        s.notice = "Nothing to continue later: this agent has no conversation yet"
+        return
+    } else {
+        s.asking = true
+    }
+    if !safe_id(s.agents[i].id) {
+        s.request = .Nothing
+        s.asking = false
+        s.notice = "Refused: this agent has an unexpected session ID"
+        return
+    }
+    s.target = .Some(Agent {
+        name: s.agents[i].name.clone(), pid: s.agents[i].pid, start: s.agents[i].start,
+        rss_kb: s.agents[i].rss_kb, session: s.agents[i].session.clone(),
+        project: s.agents[i].project.clone(), model: s.agents[i].model.clone(),
+        id: s.agents[i].id.clone(), cwd: s.agents[i].cwd.clone(), helpers: s.agents[i].helpers,
+    })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+            let text = "bp: memory, pressure, ports and AI agents of this machine\n\n$HELP\n"
+            return if (try std.sys.Stdio.write_out(text)).ok() is .Some(_) { 0 } else { 1 }
+        }
+        let config = tui.RunConfig { title: "Blood Pressure", tick_ms: FRAME_MS, mouse: false }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        rt.set_theme(blood_theme(rt.theme().depth))
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(1)
+        defer std.sync.Channel.release(inbox)
+        let state = State {}
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => refresh(mut s); draw(mut s, mut v) },
+            { _, move _ => .None },
+            { mut s, ev, _ =>
+                let action = on_key(mut s, ev)
+                perform(mut s)
+                action
+            },
+        )
+        if status == 0 { 0 } else { 1 }
+    }
+}

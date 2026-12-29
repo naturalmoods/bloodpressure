@@ -1,0 +1,313 @@
+namespace bloodpressure
+
+const TCP: str = """
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 02015864:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 11 1 0 100
+   1: 00000000:1FBB 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 22 1 0 100
+   2: 0100007F:0FA0 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 33 1 0 100
+   3: 010011AC:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 44 1 0 100
+   4: 0100007F:0FA0 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 55 1 0 100
+"""
+
+const TCP6: str = """
+   0: 5C117AFD0000E0A10000000001000000:01BD 00000000000000000000000000000000:0000 0A 0:0 00:0 0 0 0 66 2 0 100
+   1: 00000000000000000000000000000000:1FBB 00000000000000000000000000000000:0000 0A 0:0 00:0 0 1000 0 77 2 0 100
+   2: 0000000000000000FFFF00000100007F:0050 00000000000000000000000000000000:0000 0A 0:0 00:0 0 0 0 88 2 0 100
+"""
+
+priv fn sample_ports() -> Vec<Port> {
+    let owners: Map<str, u64> = Map.new()
+    owners.insert("22", 66)
+    owners.insert("77", 66)
+    owners.insert("33", 59)
+    let ports: Vec<Port> = []
+    parse_ports(TCP, owners, mut ports)
+    parse_ports(TCP6, owners, mut ports)
+    sort_ports(mut ports)
+    ports
+}
+
+test "ports: scope, owner, merged IPv6 twin and order" {
+    let ports = sample_ports()
+    assert ports.len() == 6
+    assert ports[0].port == 4000 && ports[0].scope == "local only" && ports[0].pid == 59
+    assert ports[1].port == 8123 && ports[1].scope == "all networks" && ports[1].pid == 66
+    assert ports[2].port == 53 && ports[2].scope == "172.17.0.1"
+    assert ports[3].port == 80 && ports[3].scope == "local only"
+    assert ports[4].port == 443 && ports[4].scope == "tailscale" && ports[4].pid == 0
+    assert ports[5].port == 445 && ports[5].scope == "tailscale"
+}
+
+test "a process name can contain spaces and parentheses" {
+    let tail = " S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 999 256 1 1"
+    let .Some(p) = parse_proc("66 (tmux: (x) y)$tail") else { fail std.NotFound {} }
+    assert p.pid == 66 && p.name == "tmux: (x) y" && p.rss_kb == 1024
+    assert parse_proc("") is .None
+}
+
+priv fn sample_programs() -> Vec<Program> {
+    let last: Map<u64, u64> = Map.new()
+    last.insert(1, 100)
+    last.insert(2, 50)
+    by_program([
+        Proc { pid: 1, rss_kb: 100, name: "node", ticks: 150 },
+        Proc { pid: 2, rss_kb: 300, name: "tmux: server", ticks: 350 },
+        Proc { pid: 3, rss_kb: 250, name: "node", ticks: 5 },
+        Proc { pid: 4, rss_kb: 0, name: "kworker/0:1", ticks: 9 },
+    ], last, 2000)
+}
+
+test "programs are summed by name, with CPU since the last refresh" {
+    let programs = sample_programs()
+    assert programs.len() == 2
+    assert programs[0].name == "node" && programs[0].count == 2 && programs[0].rss_kb == 350
+    // 55 ticks (0.55 s) in 2 s is 27.5% of a core.
+    assert programs[0].cpu == 275
+    assert programs[1].cpu == 1500
+    assert program_order(programs, false) == [0, 1]
+    assert program_order(programs, true) == [1, 0]
+}
+
+test "Tab opens the programs screen, c and m sort it" {
+    let state = State { ports: sample_ports(), programs: sample_programs(), screen: .Ports }
+    let app = tui.TestApp.new<Msg>(100, 30)
+    assert on_key(mut state, app.feed_bytes(b"\t")[0]) is .Redraw
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Programs: 2") && app.contains("27.5%") && !app.contains("8123")
+    assert on_key(mut state, app.feed_bytes(b"c")[0]) is .Redraw
+    assert state.by_cpu
+    assert on_key(mut state, app.feed_bytes(b"m")[0]) is .Redraw
+    assert !state.by_cpu
+}
+
+test "agents include their children, and idle ones come first" {
+    let agents = find_agents([
+        Proc { pid: 1, rss_kb: 9, name: "systemd" },
+        Proc { pid: 10, rss_kb: 300, name: "claude", parent: 1, start: 77 },
+        Proc { pid: 11, rss_kb: 50, name: "bash", parent: 10 },
+        Proc { pid: 12, rss_kb: 200, name: "claude", parent: 11 },
+        Proc { pid: 20, rss_kb: 100, name: "codex", parent: 1, start: 88 },
+        Proc { pid: 30, rss_kb: 250, name: "claude", parent: 1, start: 99 },
+    ], Map.new(), 0)
+    assert agents.len() == 3
+    assert agents[0].pid == 10 && agents[0].rss_kb == 550
+
+    let json = "{\"pid\":30,\"procStart\":\"99\",\"status\":\"idle\",\"statusUpdatedAt\":60000,\"name\":\"x\",\"extra\":[1]}"
+    apply_session(mut agents[2], std.json.decode<Session>(json)?, 7_260_000)
+    // Same pid as a running agent, but written by an earlier process.
+    apply_session(mut agents[0], Session { pid: 10, procStart: "5", status: "idle" }, 0)
+    assert agents[0].state == ""
+    apply_session(mut agents[0], Session { pid: 10, procStart: "77", status: "busy" }, 0)
+    sort_agents(mut agents)
+    assert agents[0].pid == 30 && agents[0].state == "idle" && duration(agents[0].minutes) == "2 h"
+    assert agents[1].name == "codex"
+    assert agents[2].state == "working"
+
+    let state = State { agents: move agents }
+    let app = tui.TestApp.new<Msg>(110, 30)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("AI agents: 3, 1 idle") && app.contains("working") && app.contains("unknown")
+}
+
+test "the model is the one of the last real answer" {
+    let text = "{\"message\":{\"model\":\"claude-opus-5-5\"}}\n{\"message\":{\"model\":\"claude-haiku-5-5\"}}\n"
+    assert last_model(text) == "haiku-5-5"
+    assert last_model("$text{\"message\":{\"model\":\"<synthetic>\"}}") == "haiku-5-5"
+    assert last_model("no model here") == ""
+    let s = Session { cwd: "/home/p/projects/x.hu", sessionId: "ab" }
+    assert transcript_path("/home/p", s) == "/home/p/.claude/projects/-home-p-projects-x-hu/ab.jsonl"
+}
+
+test "memory pressure names the idle agent that frees the most" {
+    let stall = parse_stall("some avg10=12.60 avg60=1.00 avg300=0.00 total=1\nfull avg10=3.01 avg60=0.00 avg300=0.00 total=1\n")
+    assert stall.some == 126 && stall.all == 30
+    let agents: Vec<Agent> = [
+        Agent { name: "claude", pid: 1, start: 1, rss_kb: 900_000, state: "working", project: "a" },
+        Agent { name: "claude", pid: 2, start: 1, rss_kb: 204_800, state: "idle", project: "b" },
+        Agent { name: "claude", pid: 3, start: 1, rss_kb: 307_200, state: "idle", project: "c" },
+    ]
+    assert advice(agents, stall) == "Memory is short: park claude in c to free 300 MB"
+    assert advice(agents, Stall { some: 99 }) == ""
+    assert advice([], stall).contains("no Claude is idle")
+
+    let state = State { agents: move agents, pressure: .Some(Pressure { memory: stall }) }
+    let app = tui.TestApp.new<Msg>(110, 30)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("12.6/3.0 memory") && app.contains("park claude in c")
+}
+
+test "x asks first, and only parks an idle agent with a conversation" {
+    let agents: Vec<Agent> = [
+        Agent { name: "claude", pid: 2, start: 1, rss_kb: 204_800, state: "idle", project: "b", transcript_len: 9, helpers: 2, id: "ab" },
+        Agent { name: "claude", pid: 3, start: 1, state: "working", project: "c", transcript_len: 9 },
+    ]
+    let state = State { agents: move agents }
+    let app = tui.TestApp.new<Msg>(80, 24)
+    on_key(mut state, app.feed_bytes(b"x")[0])
+    assert state.asking && state.request == .Nothing
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Close claude in b, which has 2 programs running? Frees 200 MB")
+    // Any key but y cancels, also the one that would quit.
+    assert on_key(mut state, app.feed_bytes(b"q")[0]) is .Redraw
+    assert !state.asking && state.request == .Nothing
+    on_key(mut state, app.feed_bytes(b"x")[0])
+    on_key(mut state, app.feed_bytes(b"y")[0])
+    assert state.request == .Park
+
+    state.request = .Nothing
+    app.draw { mut v => draw(mut state, mut v) }
+    on_key(mut state, app.feed_bytes(b"j")[0])
+    on_key(mut state, app.feed_bytes(b"x")[0])
+    assert !state.asking && state.notice.contains("Only an idle")
+
+    state.notice = "Run: cd '/home/p/projects/a-rather-long-folder-name' && claude --resume 9315fede-ef99-43fe-9fca-45938965e40e"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("45938965e40e") && app.contains("q quit")
+}
+
+test "an agent with an unsafe session id is refused" {
+    assert safe_id("9315fede-ef99-43fe-9fca-45938965e40e")
+    for id in ["", "ab; touch x", "$(x)", "a\nb", "--help"] {
+        assert !safe_id(id)
+        for parked in [true, false] {
+            let agents: Vec<Agent> = [Agent {
+                name: "claude", pid: 2, start: 1, transcript_len: 9, id: id.clone(),
+                state: if parked { "parked" } else { "idle" },
+            }]
+            let state = State { agents: move agents }
+            // `x` parks or forgets; Enter copies the command of a parked agent.
+            choose(mut state, true)
+            assert state.request == .Nothing && !state.asking && state.notice.contains("Refused")
+            state.notice = ""
+            choose(mut state, false)
+            assert state.request == .Nothing && !state.asking && state.notice.contains("Refused") == parked
+        }
+    }
+}
+
+test "a parked agent is listed until its conversation runs again" {
+    let json = "[{\"id\":\"ab\",\"cwd\":\"/home/p/it's\",\"name\":\"claude\",\"session\":\"x\",\"model\":\"m\",\"pid\":7,\"start\":1,\"parked_at\":0}]"
+    let parked = std.json.decode<Vec<Parked>>(json)?
+    assert std.json.encode(parked) == json
+
+    let none: Vec<Agent> = []
+    add_parked(mut none, parked, "/home/p", 120_000)
+    assert none.len() == 1 && none[0].state == "parked" && none[0].minutes == 2
+    assert resume_command(none[0]) == "cd '/home/p/it'\\''s' && claude --resume ab"
+
+    // The closed process itself, still exiting: kept, but not listed twice.
+    let exiting: Vec<Agent> = [Agent { name: "claude", pid: 7, start: 1, id: "ab" }]
+    assert still_parked(parked, exiting).len() == 1
+    add_parked(mut exiting, parked, "/home/p", 0)
+    assert exiting.len() == 1
+
+    let resumed: Vec<Agent> = [Agent { name: "claude", pid: 8, start: 5, id: "ab" }]
+    assert still_parked(parked, resumed).len() == 0
+}
+
+test "instances changing the parked list at once lose nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        std.sys.Fs.make_dir_all("$home/.local/state")?
+        let ids = ["k${i}" for i in 0..40]
+        save_parked(home, [Parked { id: id.clone(), cwd: "/x", name: "claude", session: "", model: "", pid: 1, start: 1, parked_at: 0 } for id in ids])?
+        // Each one sees a different conversation running again and removes it.
+        let done = std.tasks.par_map(ids) { id =>
+            let resumed: Vec<Agent> = [Agent { name: "claude", pid: 2, start: 2, id: id.clone() }]
+            (try current_parked(home, resumed)).ok() is .Some(_)
+        }
+        for ok in done { assert ok }
+        assert load_parked(home)?.len() == 0
+    }
+}
+
+test "the pulse moves left and beats faster under pressure" {
+    assert trace(0, 6, 8) == "▂▁█▁▃▁▂▁"
+    assert trace(1, 6, 8) == "▁█▁▃▁▂▁█"
+    assert beat_period(Pressure {}) == 12 && beat_period(Pressure { memory: Stall { some: 1000 } }) == 6
+    assert beat_period(Pressure { cpu: Stall { some: 150 } }) == 9 && beat_period(Pressure { disk: Stall { some: 300 } }) == 6
+}
+
+test "? opens the help, and any key closes it" {
+    let state = State {}
+    let app = tui.TestApp.new<Msg>(80, 24)
+    // Shift and a comma, as on a Hungarian keyboard, from a terminal that reports modifiers.
+    on_key(mut state, app.feed_bytes(b"\x1b[44:63;2u")[0])
+    assert state.help
+    state.help = false
+    on_key(mut state, app.feed_bytes(b"?")[0])
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Heartbeat") && app.contains("share a folder.") && app.contains("any key closes")
+    // Also the key that would quit.
+    assert on_key(mut state, app.feed_bytes(b"q")[0]) is .Redraw
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("Heartbeat") && app.contains("? help")
+}
+
+test "the figures stay whole inside the bar, wherever its filled part ends" {
+    for available in [0u64, 1_677_721, 8_000_000, 16_117_760] {
+        let state = State { memory: Memory { total: 16_117_760, available, swap_total: 0 } }
+        for width in [80u16, 112] {
+            let app = tui.TestApp.new<Msg>(width, 24)
+            app.draw { mut v => draw(mut state, mut v) }
+            assert app.row(2).contains("${size(16_117_760 - available)} / 15.3 GB")
+            assert app.row(3).contains("0 MB / 0 MB")
+        }
+    }
+}
+
+test "the logs of Codex, Pi and Muse tell whether they work" {
+    let begun = "{\"timestamp\":\"2026-12-29T15:43:08.373Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"1\"}}\n"
+    let chat = "{\"timestamp\":\"2026-12-29T15:43:10Z\",\"payload\":{\"type\":\"message\",\"text\":\"\\\"payload\\\":{\\\"type\\\":\\\"task_complete\\\"\"}}\n"
+    let ended = "{\"timestamp\":\"2026-12-29T15:43:30.398Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n"
+    assert codex_activity("$begun$chat", false) == .Some(Activity { working: true, since: 1_798_558_988_373 })
+    assert codex_activity("$begun$chat$ended", false) == .Some(Activity { working: false, since: 1_798_559_010_398 })
+    assert codex_activity("$begun$ended$begun", false) == .Some(Activity { working: true, since: 1_798_558_988_373 })
+    assert codex_activity(chat, false) is .None && codex_activity(chat, true) == .Some(Activity { working: true, since: 0 })
+
+    let user = "{\"type\":\"message\",\"timestamp\":\"2026-12-29T15:41:27Z\",\"message\":{\"role\":\"user\"}}\n"
+    let tool = "{\"type\":\"message\",\"timestamp\":\"2026-12-29T15:41:28Z\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\"}}\n"
+    let answer = "{\"type\":\"message\",\"timestamp\":\"2026-12-29T15:41:41Z\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}\n"
+    assert pi_activity("$user$tool") == .Some(Activity { working: true, since: 1_798_558_887_000 })
+    assert pi_activity("$user$tool$answer") == .Some(Activity { working: false, since: 1_798_558_901_000 })
+    assert pi_activity("") is .None
+
+    let run = "{\"children\":[{\"record_json\":\"{\\\"recorded_at\\\":1798558887000123,\\\"payload\\\":{\\\"kind\\\":\\\"run\\\",\\\"event\\\":{\\\"kind\\\":\\\"started\\\",\\\"prompt\\\":1}}}\"}]}\n"
+    let over = "{\"recorded_at\":1798558889000456,\"payload\":{\"kind\":\"run\",\"event\":{\"kind\":\"terminal\",\"terminal\":\"failed\"}}}\n"
+    assert muse_activity(run, false) == .Some(Activity { working: true, since: 1_798_558_887_000 })
+    assert muse_activity("$run$over", false) == .Some(Activity { working: false, since: 1_798_558_889_000 })
+    assert muse_activity("{}", false) is .None
+
+    assert row_activity("1 1798558886721\n") == .Some(Activity { working: true, since: 1_798_558_886_721 })
+    assert row_activity("") is .None
+}
+
+test "an idle agent that cannot be parked is neither suggested nor closed" {
+    let agents: Vec<Agent> = [Agent { name: "codex", pid: 2, start: 1, rss_kb: 900_000, state: "idle", transcript_len: 9, id: "ab" }]
+    assert advice(agents, Stall { some: 500 }).contains("no Claude is idle")
+    let state = State { agents: move agents }
+    choose(mut state, true)
+    assert !state.asking && state.request == .Nothing && state.notice.contains("Only an idle Claude")
+}
+
+test "paths, sizes and an empty swap" {
+    assert project_of("/home/p/projects/x/web", "/home/p") == "x/web"
+    assert project_of("/home/p/y", "/home/p") == "~/y"
+    assert project_of("/home/p", "/home/p") == "~"
+    assert project_of("/srv", "/home/p") == "/srv"
+    assert size(2048) == "2 MB" && size(1_572_864) == "1.5 GB"
+    assert permille(0, 0) == 0
+    assert parse_memory("MemTotal: 10 kB\nMemAvailable: 4 kB\n").available == 4
+}
+
+test "the screen shows ports, and keys move the selection" {
+    let state = State { ports: sample_ports(), screen: .Ports }
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("8123") && app.contains("all networks") && app.contains("q quit")
+    let down = app.feed_bytes(b"j")
+    assert on_key(mut state, down[0]) is .Redraw
+    assert state.table.selected == 1
+}

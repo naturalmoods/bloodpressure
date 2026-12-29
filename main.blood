@@ -925,7 +925,8 @@ priv fn repaint() needs { std.sys.Fs, std.sys.Process } {
 
 priv fn pen(rgb: u32) -> tui.InkPen { tui.InkPen { foreground: ui.tokens.PackedColor.hex(rgb) } }
 
-/// The colours of Blood's website, and no others: two reds, white and greys on near-black.
+/// The colours of Blood's website: two reds, white and greys on near-black. Only an idle agent's
+/// state has another one, sand.
 priv fn blood_theme(depth: std.sys.ColorDepth) -> tui.Theme {
     tui.Theme {
         base: ui.tokens.PackedColor.hex(0x0c0c0c),
@@ -1118,7 +1119,7 @@ priv fn draw_agents(mut s: State, mut v: tui.View<Msg>, rows: u64) {
         tui.kit.table_row(mut v, i, i == s.agent_table.selected, 1) { mut v =>
             let known = s.agents[i].state.len() > 0
             let running = s.agents[i].state != "parked"
-            let state_ink = if !running { th.quiet } else if s.agents[i].state == "idle" { th.warn } else if s.agents[i].state == "working" { th.ok } else { th.quiet }
+            let state_ink = if !running { th.quiet } else if s.agents[i].state == "idle" { pen(0xd1bc8c) } else if s.agents[i].state == "working" { th.ok } else { th.quiet }
             let ink = th.text
             tui.kit.table_cell(mut v, if known { " ${s.agents[i].state}" } else { " unknown" }, cols[0], state_ink.foreground, state_ink.attributes)
             tui.kit.table_cell(mut v, if known && s.agents[i].state != "server" { duration(s.agents[i].minutes) } else { "" }, cols[1], ink.foreground, ink.attributes)

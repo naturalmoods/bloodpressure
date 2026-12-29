@@ -10,6 +10,8 @@ const CHROME_ROWS: u64 = 10
 const TAIL_BYTES: u64 = 262_144
 /// Memory pressure (tenths of a percent of the last 10 s) from which closing an agent is suggested.
 const HIGH_PRESSURE: u64 = 100
+/// "The window has a new size", on Linux.
+const SIGWINCH: i32 = 28
 
 /// Shown by `?` and `bp --help`. Has to fit in 80 columns and 15 rows.
 const HELP: str = """
@@ -907,6 +909,16 @@ priv fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
         std.Malformed { .. } => { s.error = "Unreadable data under /proc" }
     }
     s.next_refresh = std.perf.now_ns() + REFRESH_NS
+    repaint()
+}
+
+/// Has the whole screen drawn again. Only changes are sent otherwise, so a terminal that lost the
+/// picture, as when its pane is resized, would keep showing fragments. The signal for a new
+/// window size does it, and has the size read again too.
+priv fn repaint() needs { std.sys.Fs, std.sys.Process } {
+    if parse_proc(std.sys.Fs.read_text("/proc/self/stat") ?? "") is .Some(me) {
+        std.sys.Process.kill(me.pid, SIGWINCH) catch { std.os.Errno { .. } => () }
+    }
 }
 
 // --- screen ---

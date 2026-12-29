@@ -912,16 +912,16 @@ priv fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
 // --- screen ---
 
 /// Blood's own reds, from its logo and website, on its near-black background.
-priv fn blood_theme(depth: terminal.ColorDepth) -> tui.Theme {
-    let ruby = tui.InkPen { foreground: tui.Color.hex(0xdc1f3a) }
+priv fn blood_theme(depth: std.sys.ColorDepth) -> tui.Theme {
+    let ruby = tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xdc1f3a) }
     tui.Theme {
-        base: tui.Color.hex(0x0c0c0c),
-        raised: tui.Color.hex(0x1c1013),
-        selected: tui.Color.hex(0x4a0d18),
-        title: tui.InkPen { foreground: tui.Color.hex(0xff4157) },
+        base: ui.tokens.PackedColor.hex(0x0c0c0c),
+        raised: ui.tokens.PackedColor.hex(0x1c1013),
+        selected: ui.tokens.PackedColor.hex(0x4a0d18),
+        title: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xff4157) },
         accent: ruby,
-        danger: tui.InkPen { foreground: tui.Color.hex(0xff4157) },
-        border: tui.Color.hex(0x3a2025),
+        danger: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xff4157) },
+        border: ui.tokens.PackedColor.hex(0x3a2025),
         ..tui.Theme.dark(depth)
     }
 }
@@ -943,7 +943,7 @@ priv fn bar(mut v: tui.View<Msg>, label: str, used: u64, total: u64) {
     let filled = std.num.min(cells, text.len()) * pm.to_u64() / 1000
     v.row(.{ width: .Fill }) { mut v =>
         v.text(label, .{ width: .fixed(9), bold: true })
-        v.text(text[0..filled], .{ background: color, foreground: if high { th.base } else { tui.Color.hex(0xffffff) }, bold: true })
+        v.text(text[0..filled], .{ background: color, foreground: if high { th.base } else { ui.tokens.PackedColor.hex(0xffffff) }, bold: true })
         v.text(text[filled..], .{ background: th.border, foreground: if high { color } else { th.text.foreground }, bold: true })
     }
 }
@@ -1119,7 +1119,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
             // The heart lights up while the spike enters the trace on the right.
             let beat = (frame + PULSE_CELLS - 1) % period
             // Drawn from braille dots: many fonts have a `♥` wider than one cell, which gets cut off.
-            v.text("⠺⡾⠂ ", .{ foreground: if beat >= 2 && beat <= 4 { th.danger.foreground } else { tui.Color.hex(0x7a1828) } })
+            v.text("⠺⡾⠂ ", .{ foreground: if beat >= 2 && beat <= 4 { th.danger.foreground } else { ui.tokens.PackedColor.hex(0x7a1828) } })
             v.text("Blood Pressure ", .{ bold: true })
             v.text(trace(frame, period, PULSE_CELLS), .{ foreground: th.accent.foreground })
             v.spacer(.Fill, .fixed(1))

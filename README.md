@@ -15,7 +15,7 @@ Press `?` for all keys.
 
 ## Install
 
-Needs Linux on x86-64 and [Blood](https://github.com/anomalyco/blood) 0.0.25. Optional: `wl-copy` for the clipboard, `sqlite3` for the state of OpenCode and agy.
+Needs Linux on x86-64 and [Blood](https://github.com/anomalyco/blood) 0.0.26. Optional: `wl-copy` for the clipboard, `sqlite3` for the state of OpenCode and agy.
 
 ```sh
 blood build --opt z -o bp

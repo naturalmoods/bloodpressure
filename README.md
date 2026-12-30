@@ -1,5 +1,7 @@
 # Blood Pressure
 
+[![BloodPkg](https://bloodpkg.org/badge/naturalmoods/bloodpressure.svg)](https://bloodpkg.org/pkg/naturalmoods/bloodpressure/)
+
 **Is this machine short of memory, and which idle AI agent can I close to fix it?** `bp` answers that in a Linux terminal, and brings a closed Claude Code conversation back later.
 
 ![Memory and swap bars, pressure figures, and a list of idle, working and parked agents](preview.png)

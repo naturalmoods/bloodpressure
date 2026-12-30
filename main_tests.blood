@@ -39,9 +39,9 @@ test "ports: scope, owner, merged IPv6 twin and order" {
 }
 
 test "a process name can contain spaces and parentheses" {
-    let tail = " S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 999 256 1 1"
+    let tail = " S 1 1 1 34816 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 999 256 1 1"
     let .Some(p) = parse_proc("66 (tmux: (x) y)$tail") else { fail std.NotFound {} }
-    assert p.pid == 66 && p.name == "tmux: (x) y" && p.rss_kb == 1024
+    assert p.pid == 66 && p.name == "tmux: (x) y" && p.rss_kb == 1024 && p.tty == 34_816
     assert parse_proc("") is .None
 }
 
@@ -317,4 +317,336 @@ test "the load counts CPU threads and shows its direction" {
     let load = parse_load("3.42 2.87 1.95 2/900 123\n", stat)
     assert load.now == 34 && load.before == 28 && load.threads == 2 && trend(load) == "↑"
     assert trend(Load { now: 1, before: 2 }) == "↓" && trend(Load { now: 2, before: 2 }) == "→"
+}
+
+/// A process as `/proc/PID/stat` describes it, without the figures a leftover test does not need.
+priv fn proc(pid: u64, name: str, parent: u64, start: u64) -> Proc {
+    Proc { pid, rss_kb: 1000, name: name.clone(), parent, start }
+}
+
+test "an orphan is a leftover only when the agent that started it is gone" {
+    let claude_alive: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(40, "claude", 1, 500)]
+    let root = Proc { pid: 30, rss_kb: 0, name: "node", parent: 1, start: 900 }
+    assert left_by(root, ["claude"], 40, false, false, claude_alive) == ""
+    // The Claude that named itself is gone: another program has its pid.
+    let gone: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(40, "bash", 1, 500)]
+    assert left_by(root, ["claude"], 40, false, false, gone) == "left by claude"
+    // Or a younger Claude has it: the owner started no later than what it left.
+    let younger: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(40, "claude", 1, 950)]
+    assert left_by(root, ["claude"], 40, false, false, younger) == "left by claude"
+    // Only Claude Code names its process: another Codex may be the one that is alive.
+    let codex: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(50, "codex", 1, 800)]
+    assert left_by(root, ["codex"], 0, false, false, codex) == ""
+    let later: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(50, "codex", 1, 950)]
+    assert left_by(root, ["codex"], 0, false, false, later) == "left by codex"
+    // Nobody marked it, so bp cannot tell whose it was.
+    assert left_by(root, [], 0, false, false, codex) == ""
+}
+
+test "the environment says which agents left a process behind" {
+    let (claude, owner) = env_marks("HOME=/home/p\0CLAUDE_PID=40")
+    assert claude == ["claude"] && owner == 40
+    let (pi, _) = env_marks("PI_CODING_AGENT=1\0")
+    assert pi == ["pi"]
+    let (ai, _) = env_marks("AI_AGENT=pi\0")
+    assert ai == ["pi"]
+    let (none, _) = env_marks("AI_AGENT=other\0HOME=/home/p")
+    assert none.len() == 0
+    let (opencode, _) = env_marks("OPENCODE=1\0")
+    assert opencode == ["opencode"]
+    let (codex, _) = env_marks("CODEX_THREAD_ID=x\0CODEX_CI=1\0")
+    assert codex == ["codex"]
+    let (empty, _) = env_marks("")
+    assert empty.len() == 0
+    // Claude Code's own variable takes the place of a plain CLAUDECODE; other kinds stay.
+    let (both, owner) = env_marks("CLAUDECODE=1\0CODEX_CI=1\0CLAUDE_PID=40\0")
+    assert both == ["claude", "codex"] && owner == 40
+    // Every marked kind counts: a living older Codex keeps it, though no Claude runs.
+    let root = Proc { pid: 30, rss_kb: 0, name: "node", parent: 1, start: 900 }
+    let older_codex: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(50, "codex", 1, 800)]
+    assert left_by(root, both, owner, false, false, older_codex) == ""
+    // A dead CLAUDE_PID does not hide a living older Codex either.
+    let (dead, dead_owner) = env_marks("CLAUDE_PID=999\0CODEX_CI=1\0")
+    assert left_by(root, dead, dead_owner, false, false, older_codex) == ""
+    // Only when neither kind runs is it listed, under Claude Code's name.
+    assert left_by(root, both, owner, false, false, [proc(1, "systemd", 0, 1)]) == "left by claude"
+    // Without Claude Code among the marks the first kind names it.
+    assert left_by(root, ["opencode"], 0, false, false, [proc(1, "systemd", 0, 1)]) == "left by opencode"
+}
+
+test "only a windowless browser is nobody's" {
+    let procs: Vec<Proc> = [proc(1, "systemd", 0, 1)]
+    let browser = Proc { pid: 60, rss_kb: 400, name: "chrome", parent: 1, start: 900 }
+    assert headless_of("--headless=new\0--remote-debugging-port=0\0")
+    assert headless_of("chrome\0--headless\0")
+    assert headless_of("-headless\0")
+    // Chrome rewrites its arguments into one string, separated by spaces.
+    assert headless_of("/opt/chrome --headless=new --disable-gpu")
+    assert !headless_of("--user-data-dir=/tmp/x\0")
+    // A NUL-separated argument that holds a space is one argument, not two.
+    assert !headless_of("firefox\0--search\0chrome --headless")
+    assert left_by(browser, ["claude"], 40, true, false, procs) == "headless browser"
+    // Without the flag it may be the user's own browser, even when an agent started it.
+    assert left_by(browser, ["claude"], 40, false, false, procs) == ""
+}
+
+test "only an old orphan without a terminal or an agent is read further" {
+    let uptime = 100_000
+    let old: Vec<Proc> = [
+        proc(1, "systemd", 0, 1),
+        proc(30, "node", 1, 39_000),
+        proc(31, "esbuild", 30, 39_500),
+    ]
+    assert tree_of(old, 1) == [1, 2]
+    assert leftover_roots(old, uptime) == [1]
+    // Ten minutes are the line: one tick less is not a leftover.
+    assert leftover_roots(old, 99_000) == [1]
+    assert leftover_roots(old, 98_999).len() == 0
+    // A terminal or an agent below the root belongs to a session that is still watched.
+    let watched: Vec<Proc> = [
+        proc(1, "systemd", 0, 1),
+        proc(30, "node", 1, 39_000),
+        Proc { pid: 31, rss_kb: 0, name: "esbuild", parent: 30, start: 39_500, tty: 34_816 },
+    ]
+    assert leftover_roots(watched, uptime).len() == 0
+    let agent: Vec<Proc> = [
+        proc(1, "systemd", 0, 1),
+        proc(30, "node", 1, 39_000),
+        proc(31, "codex", 30, 39_500),
+    ]
+    assert leftover_roots(agent, uptime).len() == 0
+    // The user manager reparents what its services start, and a crash reporter ends with its browser.
+    let service: Vec<Proc> = [proc(700, "init", 0, 1), proc(500, "systemd", 700, 1), proc(30, "node", 500, 39_000)]
+    assert leftover_roots(service, uptime) == [2]
+    let crashpad: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(30, "chrome_crashpad", 1, 39_000)]
+    assert leftover_roots(crashpad, uptime).len() == 0
+}
+
+test "a leftover's memory is its own, and stopping looks again" {
+    let status = "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t 2048 kB\nRssAnon:\t 1000 kB\nVmSwap:\t 24 kB\n"
+    assert uid_of(status) == 1000
+    assert anon_swap_kb(status) == 1024
+    assert uid_of("Name:\tkworker/0:1\n") == 0 && anon_swap_kb("VmRSS:\t 900 kB\n") == 0
+    assert uptime_ticks("12345.67 40000.00\n") == 1_234_567 && uptime_ticks("") == 0
+
+    let found: Vec<Agent> = [Agent { name: "node", pid: 30, start: 39_000, state: "leftover" }]
+    let shown = Agent { name: "node", pid: 30, start: 39_000 }
+    assert still_leftover(found, shown)
+    // The pid now runs a younger process, or one that is no leftover.
+    assert !still_leftover(found, Agent { name: "node", pid: 30, start: 39_001 })
+    assert !still_leftover(found, Agent { name: "node", pid: 31, start: 39_000 })
+    let none: Vec<Agent> = []
+    assert !still_leftover(none, shown)
+}
+
+test "x asks before stopping a leftover, and only y stops it" {
+    let agents: Vec<Agent> = [
+        Agent { name: "claude", pid: 10, start: 5, rss_kb: 102_400, state: "working", project: "web" },
+        Agent { name: "node", pid: 30, start: 39_000, rss_kb: 307_200, state: "leftover", minutes: 630, project: "api", session: "left by claude", helpers: 2 },
+        Agent { name: "claude", pid: 0, start: 0, state: "parked", project: "old", session: "x", id: "ab" },
+    ]
+    let state = State { agents: move agents }
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("AI agents: 1, 0 idle using 0 MB, 1 leftover using 300 MB, 1 parked")
+    assert app.contains("leftover") && app.contains("left by claude")
+    // Age, memory and CPU of the row.
+    assert app.contains("10 h") && app.contains("300 MB") && app.contains("0.0%")
+
+    // Down to the leftover, then `x`: no request yet, only the question.
+    on_key(mut state, app.feed_bytes(b"j")[0])
+    on_key(mut state, app.feed_bytes(b"x")[0])
+    assert state.asking && state.request == .Nothing
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Stop node in api, which has 2 programs running? Frees 300 MB")
+    assert app.contains("y stop") && !app.contains("y close")
+
+    // Any key but y cancels, also Enter.
+    assert on_key(mut state, app.feed_bytes(b"\r")[0]) is .Redraw
+    assert !state.asking && state.request == .Nothing
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("x stop") && !app.contains("x park") && !app.contains("Enter copy")
+    on_key(mut state, app.feed_bytes(b"x")[0])
+    on_key(mut state, app.feed_bytes(b"y")[0])
+    assert state.request == .Stop
+
+    // Enter on a leftover neither parks nor copies it: nothing happens at all.
+    let only: Vec<Agent> = [Agent { name: "node", pid: 30, start: 39_000, state: "leftover", project: "api" }]
+    let entered = State { agents: only }
+    on_key(mut entered, app.feed_bytes(b"\r")[0])
+    assert entered.target is .None && entered.request == .Nothing && !entered.asking
+
+    // Living agents come first, leftovers after them, and the parked ones last.
+    let ranks: Vec<Agent> = [
+        Agent { name: "claude", pid: 1, start: 1, state: "parked" },
+        Agent { name: "node", pid: 2, start: 1, state: "leftover" },
+        Agent { name: "claude", pid: 3, start: 1, state: "working" },
+        Agent { name: "claude", pid: 4, start: 1, state: "idle", minutes: 5 },
+    ]
+    sort_agents(mut ranks)
+    assert ranks[0].state == "idle" && ranks[1].state == "working"
+    assert ranks[2].state == "leftover" && ranks[3].state == "parked"
+}
+
+test "a headless browser may still be used by an agent that runs" {
+    let agents: Vec<Agent> = [
+        Agent { name: "chrome", pid: 60, start: 39_000, rss_kb: 552_960, state: "leftover", project: "bp", session: "headless browser", helpers: 3 },
+        Agent { name: "claude", pid: 10, start: 5, state: "working", project: "web" },
+    ]
+    let state = State { agents: move agents }
+    let app = tui.TestApp.new<Msg>(100, 30)
+    on_key(mut state, app.feed_bytes(b"x")[0])
+    assert state.asking && state.target is .Some(a) && a.state == "leftover"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Stop chrome in bp, which has 3 programs running? Frees 540 MB")
+    assert app.contains("but an agent may still be using it")
+    assert app.contains("headless browser")
+}
+
+test "the user's own browser may hide below a launcher" {
+    // `bash -c chromium`: the agent left the launcher, and the browser it opened is still open.
+    let launcher: Vec<Proc> = [
+        proc(1, "systemd", 0, 1),
+        proc(30, "bash", 1, 900),
+        proc(31, "chromium", 30, 901),
+        proc(32, "chromium", 31, 902),
+    ]
+    assert launched_browsers(launcher, 1) == [2]
+    let window: Vec<str> = ["/usr/lib/chromium/chromium --ozone-platform=wayland"]
+    assert own_browser(window)
+    assert left_by(launcher[1], ["claude"], 40, false, own_browser(window), launcher) == ""
+
+    // A headless one with its renderer is nobody's: the renderer has a browser as its parent.
+    let headless: Vec<Proc> = [
+        proc(1, "systemd", 0, 1),
+        proc(30, "bash", 1, 900),
+        proc(31, "chrome", 30, 901),
+        proc(32, "chrome", 31, 902),
+    ]
+    assert launched_browsers(headless, 1) == [2]
+    let flags: Vec<str> = ["/opt/chrome --headless=new --remote-debugging-port=0"]
+    assert !own_browser(flags)
+    assert left_by(headless[1], ["claude"], 40, false, own_browser(flags), headless) == "left by claude"
+    // Arguments that cannot be read leave a browser that may be the user's own.
+    assert own_browser([""]) && !own_browser([])
+
+    // Every browser is protected this way, not just Chrome.
+    let other: Vec<Proc> = [
+        proc(1, "systemd", 0, 1),
+        proc(70, "bash", 1, 900),
+        proc(71, "librewolf", 70, 901),
+    ]
+    assert launched_browsers(other, 1) == [2]
+    assert left_by(other[1], ["claude"], 40, false, own_browser(["/usr/bin/librewolf"]), other) == ""
+}
+
+test "only the names /proc gives browsers are browsers" {
+    for name in [
+        "chrome", "chromium", "chromium-browse", "chrome-headless", "headless_shell", "firefox",
+        "firefox-bin", "firefox-esr", "GeckoMain", "librewolf", "zen", "zen-bin", "brave",
+        "brave-browser", "vivaldi-bin", "opera", "msedge", "qutebrowser", "epiphany",
+    ] {
+        assert is_browser(name)
+    }
+    // A name that only starts like one: an MCP server, a driver and the crash reporter.
+    for name in ["chrome-devtools", "chrome-devtools-mcp", "chromedriver", "chrome_crashpad", "chrome_crashpad_handler", "node"] {
+        assert !is_browser(name)
+    }
+}
+
+test "an MCP server named like Chrome hides no leftover" {
+    // The orphan `npm` root, with the chrome-devtools MCP server below it.
+    let procs: Vec<Proc> = [
+        proc(1, "systemd", 0, 1),
+        proc(30, "npm", 1, 900),
+        proc(31, "chrome-devtools", 30, 901),
+    ]
+    assert leftover_roots(procs, 100_000) == [1]
+    let windows: Vec<str> = []
+    assert launched_browsers(procs, 1).len() == 0
+    let gone: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(40, "bash", 1, 500)]
+    assert left_by(procs[1], ["claude"], 40, false, own_browser(windows), gone) == "left by claude"
+
+    // A browser with a window is nobody's leftover, and a driver follows the environment.
+    let librewolf = Proc { pid: 60, rss_kb: 400, name: "librewolf", parent: 1, start: 900 }
+    let brave = Proc { pid: 61, rss_kb: 400, name: "brave", parent: 1, start: 900 }
+    assert left_by(librewolf, ["claude"], 40, false, false, gone) == ""
+    assert left_by(brave, ["claude"], 40, false, false, gone) == ""
+    let driver = Proc { pid: 62, rss_kb: 400, name: "chromedriver", parent: 1, start: 900 }
+    assert left_by(driver, [], 0, true, false, gone) == ""
+    assert left_by(driver, ["claude"], 40, true, false, gone) == "left by claude"
+}
+
+test "an exited child is no program and no browser" {
+    let procs: Vec<Proc> = [
+        proc(1, "systemd", 0, 1),
+        proc(30, "bash", 1, 900),
+        Proc { pid: 31, rss_kb: 0, name: "chrome", parent: 30, start: 901 },
+        Proc { pid: 32, rss_kb: 400, name: "node", parent: 30, start: 902 },
+    ]
+    // The zombie has no memory: only the node below the launcher is a program.
+    assert running_below(procs, 1) == [3]
+    // Nor is a defunct browser the user's own.
+    assert launched_browsers(procs, 1).len() == 0
+}
+
+/// A `std.sys.Process` that writes every signal into the memory file system instead of sending it.
+priv layer RecordingProcess: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = cmd
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let sent = std.sys.Fs.read_text("/killed") ?? ""
+        std.sys.write_text("/killed", "$sent$pid $sig\n") ?? ()
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+/// The line `/proc/PID/stat` holds for a running process with 400 KB resident.
+priv fn fake_stat(pid: u64, name: str, parent: u64, start: u64) -> str {
+    "$pid ($name) S $parent $parent $parent 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 $start 999 100 1 1"
+}
+
+/// Writes one process into the memory file system's `/proc`, in the user's name.
+priv fn fake_proc(pid: u64, name: str, parent: u64, start: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/$pid")?
+    std.sys.write_text("/proc/$pid/stat", fake_stat(pid, name, parent, start))?
+    std.sys.write_text("/proc/$pid/status", "Uid:\t1000\t1000\t1000\t1000\nRssAnon:\t 1000 kB\nVmSwap:\t 24 kB\n")?
+}
+
+test "stopping signals the tree only, and only while it is still a leftover" {
+    provide { std.sys.MemFs, std.sys.Env.Test, RecordingProcess } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/uptime", "1000.00 100.00\n")?
+        std.sys.write_text("/proc/self/status", "Uid:\t1000\t1000\t1000\t1000\n")?
+        // The leftover: an npm root with its child, marked by a Claude that is gone.
+        fake_proc(500, "npm", 1, 39_000)?
+        fake_proc(501, "node", 500, 39_100)?
+        std.sys.write_text("/proc/500/environ", "CLAUDE_PID=999\0")?
+        // Another orphan with the same mark, which must be left alone.
+        fake_proc(600, "bash", 1, 39_000)?
+        std.sys.write_text("/proc/600/environ", "CLAUDE_PID=999\0")?
+
+        let shown = Agent { name: "npm", pid: 500, start: 39_000, state: "leftover", helpers: 1 }
+        let stopped = stop(shown)
+        assert stopped.starts_with("Stopped npm") && stopped.contains("1 program it started")
+        // SIGTERM on the root and its child, and on nothing else.
+        assert (std.sys.Fs.read_text("/killed") ?? "") == "500 15\n501 15\n"
+
+        // The pid now runs a younger process: nothing is signalled.
+        std.sys.write_text("/killed", "")?
+        let later = Agent { name: "npm", pid: 500, start: 39_001, state: "leftover" }
+        assert stop(later) == "Not stopped: it is no longer a leftover"
+        assert (std.sys.Fs.read_text("/killed") ?? "") == ""
+
+        // The Claude that started it runs again: nothing is signalled.
+        fake_proc(999, "claude", 1, 39_000)?
+        assert stop(shown) == "Not stopped: it is no longer a leftover"
+        assert (std.sys.Fs.read_text("/killed") ?? "") == ""
+    }
 }

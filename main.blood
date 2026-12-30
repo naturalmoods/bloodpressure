@@ -8,6 +8,8 @@ const TOP_PROGRAMS: u64 = 5
 const CHROME_ROWS: u64 = 10
 /// How much of a transcript's end is searched for the model name.
 const TAIL_BYTES: u64 = 262_144
+/// An orphan can be a leftover only from this old: 10 minutes, in the 1/100 s of `/proc/PID/stat`.
+const LEFTOVER_TICKS: u64 = 60_000
 /// Memory pressure (tenths of a percent of the last 10 s) from which closing an agent is suggested.
 const HIGH_PRESSURE: u64 = 100
 /// "The window has a new size", on Linux.
@@ -21,7 +23,7 @@ load       programs running or queued, ↑ rises ↓ falls; red: over CPU thread
 
 Tab        next screen: agents, ports, programs
 ↑ ↓        move the selection
-x          park an idle Claude: close it, to be continued later
+x          park an idle Claude, or stop what an agent left running
            on a parked one: remove it from the list, keep the conversation
 Enter      copy the command that continues a parked agent
 m, c       sort programs by memory or by CPU
@@ -42,7 +44,8 @@ pub struct Port {
 }
 
 /// `ticks` is the CPU time used so far and `start` the start time since boot, both in 1/100 s.
-pub struct Proc { pid: u64, rss_kb: u64, name: str, ticks: u64 = 0, parent: u64 = 0, start: u64 = 0 }
+/// `tty` is the controlling terminal, 0 when the process has none.
+pub struct Proc { pid: u64, rss_kb: u64, name: str, ticks: u64 = 0, parent: u64 = 0, start: u64 = 0, tty: u64 = 0 }
 
 /// `cpu` is in tenths of a percent of one core, as `top` counts it.
 pub struct Program { name: str, count: u64, rss_kb: u64, cpu: u64 = 0 }
@@ -60,7 +63,8 @@ pub struct Session {
     name: str = ""
 }
 
-/// A coding agent with everything it started. `state` is empty when the agent does not tell.
+/// A coding agent with everything it started, or a leftover it did not close. `state` is
+/// `leftover` for the latter, and empty when an agent does not tell.
 pub struct Agent {
     name: str
     pid: u64
@@ -97,7 +101,7 @@ pub struct Parked {
 
 /// What a key asked for. `on_key` only notes it, `perform` does it.
 @derive(Copy, Eq)
-pub enum Request { Nothing, Park, Forget, Copy }
+pub enum Request { Nothing, Park, Forget, Copy, Stop }
 
 /// Tenths of a percent of the last 10 seconds in which some, or all, programs waited for a resource.
 @derive(Copy, Eq)
@@ -232,6 +236,7 @@ priv fn parse_proc(text: str) -> Option<Proc> {
         ticks: (std.num.parse_u64(rest[11]) ?? 0) + (std.num.parse_u64(rest[12]) ?? 0),
         parent: std.num.parse_u64(rest[1]) ?? 0,
         start: std.num.parse_u64(rest[19]) ?? 0,
+        tty: std.num.parse_u64(rest[4]) ?? 0,
     })
 }
 
@@ -309,6 +314,176 @@ priv fn find_agents(procs: Vec<Proc>, last: Map<u64, u64>, elapsed_ms: u64) -> V
         if p.pid != out[slot].pid && p.rss_kb > 0 { out[slot].helpers += 1 }
     }
     out
+}
+
+/// The name of a process, "" when it is gone.
+priv fn name_of(procs: Vec<Proc>, pid: u64) -> str {
+    for p in procs { if p.pid == pid { return p.name.clone() } }
+    ""
+}
+
+/// The root and everything below it, as indexes into `procs`.
+priv fn tree_of(procs: Vec<Proc>, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = [root]
+    let next: u64 = 0
+    while next < out.len() {
+        let pid = procs[out[next]].pid
+        next += 1
+        for i in 0..procs.len() {
+            // A process is added once, so a parent loop stops: only possible because the processes
+            // are not all read at the same moment.
+            if procs[i].parent == pid && !out.contains(i) { out.push(i) }
+        }
+    }
+    out
+}
+
+/// The roots that can be leftovers: orphans, at least 10 minutes old, with no terminal and no
+/// agent anywhere in their tree. `uptime` is in 1/100 s since boot, like the start times.
+priv fn leftover_roots(procs: Vec<Proc>, uptime: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..procs.len() {
+        // Nobody's child: pid 1 or the user's own systemd took it over.
+        let orphan = procs[i].parent == 1 || (procs[i].parent > 1 && name_of(procs, procs[i].parent) == "systemd")
+        let young = std.u64.saturating_sub(uptime, procs[i].start) < LEFTOVER_TICKS
+        // A crash reporter ends with its browser, which is the one to stop.
+        if !orphan || young || procs[i].name.starts_with("chrome_crashpad") { continue }
+        let quiet = true
+        for j in tree_of(procs, i) {
+            if procs[j].tty > 0 || is_agent(procs[j].name) { quiet = false }
+        }
+        if quiet { out.push(i) }
+    }
+    out
+}
+
+/// The browsers, by the names `/proc` holds: it cuts them at 15 characters, so `chromium-browser`
+/// arrives as `chromium-browse`. A name that only starts like one is no browser: `chrome-devtools`
+/// is an MCP server, and `chromedriver` only drives a browser.
+priv fn is_browser(name: str) -> bool {
+    match name {
+        "chrome" | "chromium" | "chromium-browse" | "chrome-headless" | "headless_shell" | "firefox"
+        | "firefox-bin" | "firefox-esr" | "GeckoMain" | "librewolf" | "zen" | "zen-bin" | "brave"
+        | "brave-browser" | "vivaldi-bin" | "opera" | "msedge" | "qutebrowser" | "epiphany"
+        | "ladybird" | "Ladybird" => true
+        _ => false
+    }
+}
+
+/// The processes below `root` that still run: one without memory has exited, and only waits for its
+/// parent to notice.
+priv fn running_below(procs: Vec<Proc>, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in tree_of(procs, root) {
+        if i == root || procs[i].rss_kb == 0 { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// The browsers below `root` that no browser started. An agent can open the user's own browser
+/// with a launcher script such as `xdg-open`, while Chrome's renderers have a browser as parent.
+priv fn launched_browsers(procs: Vec<Proc>, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in running_below(procs, root) {
+        if !is_browser(procs[i].name) { continue }
+        if !is_browser(name_of(procs, procs[i].parent)) { out.push(i) }
+    }
+    out
+}
+
+/// Whether the user's own browser is among them: what the arguments of the browsers below the root
+/// gave. One without a headless flag, or with arguments that cannot be read, may still be open.
+priv fn own_browser(cmdlines: Vec<str>) -> bool {
+    for cmdline in cmdlines { if !headless_of(cmdline) { return true } }
+    false
+}
+
+/// Whether a browser was started without a window. Chrome writes it as `--headless=new`, and
+/// rewrites its arguments into one space-separated string: only then does a space separate two.
+priv fn headless_of(cmdline: str) -> bool {
+    let parts: Vec<str> = [part.clone() for part in cmdline.split("\0") if part.len() > 0]
+    if parts.len() == 1 { return headless_args(std.text.split_whitespace(parts[0])) }
+    headless_args(parts)
+}
+
+/// Whether one of `args` asks for a windowless browser.
+priv fn headless_args(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--headless" || arg == "-headless" || arg.starts_with("--headless=") { return true }
+    }
+    false
+}
+
+/// The kinds of agent whose marks are in an orphan's environment, and the pid `CLAUDE_PID` names
+/// (`0` when there is none). Every kind counts: any that still runs may still need the orphan.
+priv fn env_marks(env: str) -> (Vec<str>, u64) {
+    let kinds: Vec<str> = []
+    let owner: u64 = 0
+    for variable in env.split("\0") {
+        let .Some(at) = (try variable.find("=")).ok() else { continue }
+        let name = variable[0..at].clone()
+        let value = variable[at + 1..].clone()
+        // Claude Code names the process it is, which takes the place of a plain `CLAUDECODE`.
+        if name == "CLAUDE_PID" {
+            owner = std.num.parse_u64(value) ?? 0
+            mark_kind(mut kinds, "claude")
+            continue
+        }
+        let kind = match name {
+            "AI_AGENT" => if value == "pi" { "pi" } else { "" }
+            "PI_CODING_AGENT" => "pi"
+            "OPENCODE" => "opencode"
+            "CODEX_THREAD_ID" | "CODEX_CI" => "codex"
+            "CLAUDECODE" => "claude"
+            _ => ""
+        }
+        if kind.len() > 0 { mark_kind(mut kinds, kind) }
+    }
+    (kinds, owner)
+}
+
+/// Adds a kind to the marks, unless it is already there.
+priv fn mark_kind(mut kinds: Vec<str>, kind: str) {
+    for k in kinds { if k == kind { return } }
+    kinds.push(kind.clone())
+}
+
+/// Whether an agent of `kind` started an orphan and still runs: no later than the orphan, and with
+/// `pid` when the environment named one. A pid taken over later belongs to another process.
+priv fn agent_alive(procs: Vec<Proc>, kind: str, pid: u64, start: u64) -> bool {
+    for p in procs {
+        if p.name != kind || p.start > start { continue }
+        if pid == 0 || p.pid == pid { return true }
+    }
+    false
+}
+
+/// What left an orphan running, and `""` when it is no leftover: an agent of a kind it marks that
+/// still runs may still use what it started, an agent may also have opened the user's own browser,
+/// and that browser may still be open below a launcher the agent left behind.
+priv fn left_by(root: Proc, kinds: Vec<str>, owner: u64, headless: bool, visible: bool, procs: Vec<Proc>) -> str {
+    if visible { return "" }
+    // Chrome wipes its environment: only a windowless browser is nobody's for sure.
+    if is_browser(root.name) { return if headless { "headless browser" } else { "" } }
+    if kinds.len() == 0 { return "" }
+    for kind in kinds {
+        // Claude Code named its process, so only that one keeps the orphan; the other kinds do not
+        // say which process they are.
+        let pid = if kind == "claude" { owner } else { 0 }
+        if agent_alive(procs, kind, pid, root.start) { return "" }
+    }
+    // The label names Claude Code when it is marked, otherwise the first kind.
+    for kind in kinds { if kind == "claude" { return "left by claude" } }
+    "left by ${kinds[0]}"
+}
+
+/// Whether a fresh scan still holds `a`: the same process, and still a leftover.
+priv fn still_leftover(found: Vec<Agent>, a: Agent) -> bool {
+    for f in found {
+        if f.pid == a.pid && f.start == a.start { return true }
+    }
+    false
 }
 
 /// Adds the state an agent wrote about itself. A file left by an earlier process with the same
@@ -521,7 +696,8 @@ priv fn advice(agents: Vec<Agent>, memory: Stall) -> str {
     "Memory is short: park ${agents[b].name} in ${agents[b].project} to free ${size(agents[b].rss_kb)}"
 }
 
-/// What can be closed comes first: idle agents, longest idle on top, then unknown, then working.
+/// What can be closed comes first: idle agents, longest idle on top, then unknown, then working,
+/// then what an agent left running, then the parked ones.
 priv fn sort_agents(mut agents: Vec<Agent>) {
     agents.sort_by { a, b =>
         let ra = agent_rank(a.state)
@@ -534,7 +710,8 @@ priv fn agent_rank(state: str) -> u64 {
     match state {
         "idle" => 0
         "working" => 2
-        "parked" => 3
+        "leftover" => 3
+        "parked" => 4
         _ => 1
     }
 }
@@ -557,6 +734,37 @@ priv fn parse_memory(text: str) -> Memory {
         if cols[0] == "SwapFree:" { m.swap_free = kb }
     }
     m
+}
+
+/// The real user of a process, from the `Uid:` line of `/proc/PID/status`. A process whose status
+/// cannot be read has no line, so `0` belongs to no ordinary user.
+priv fn uid_of(text: str) -> u64 {
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() >= 2 && cols[0] == "Uid:" { return std.num.parse_u64(cols[1]) ?? 0 }
+    }
+    0
+}
+
+/// The memory only this process costs: anonymous and swapped. `VmRSS` would also count the pages a
+/// browser shares with its helpers once for each of them.
+priv fn anon_swap_kb(text: str) -> u64 {
+    let kb: u64 = 0
+    for line in text.lines() {
+        let cols = std.text.split_whitespace(line)
+        if cols.len() >= 2 && (cols[0] == "RssAnon:" || cols[0] == "VmSwap:") { kb += std.num.parse_u64(cols[1]) ?? 0 }
+    }
+    kb
+}
+
+/// `/proc/uptime` (`12345.67 99999.99`) in 1/100 s, the unit of the start times in `/proc/PID/stat`.
+priv fn uptime_ticks(text: str) -> u64 {
+    let words = std.text.split_whitespace(text)
+    if words.len() == 0 { return 0 }
+    let parts = words[0].split(".")
+    let secs = std.num.parse_u64(parts[0]) ?? 0
+    let cents = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    secs * 100 + cents
 }
 
 /// Shortens a working directory: `~/projects/x/web` is `x/web`, the rest of home is `~/...`.
@@ -600,6 +808,15 @@ priv fn pids() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<str> = []
     for e in std.sys.Fs.list("/proc")? {
         if (std.num.parse_u64(e.name) ?? 0) > 0 { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// The processes of `ids`, leaving out those that exited during the scan.
+priv fn procs_of(ids: Vec<str>) -> Vec<Proc> needs { std.sys.Fs } {
+    let out: Vec<Proc> = []
+    for pid in ids {
+        if parse_proc(std.sys.Fs.read_text("/proc/$pid/stat") ?? "") is .Some(p) { out.push(p.clone()) }
     }
     out
 }
@@ -794,6 +1011,65 @@ priv fn copy_command(a: Agent) -> str needs { std.sys.Process } {
     if (try std.sys.Process.run(cmd)).ok() is .Some(_) { "Copied: $text" } else { "Run: $text" }
 }
 
+/// The orphans agents left running. Only the candidates that passed the cheap checks are read
+/// further: their status, and the arguments or the environment of the root.
+priv fn find_leftovers(procs: Vec<Proc>, last: Map<u64, u64>, elapsed_ms: u64, me: u64, uptime: u64, home: str) -> Vec<Agent> needs { std.sys.Fs } {
+    let out: Vec<Agent> = []
+    for root in leftover_roots(procs, uptime) {
+        let pid = procs[root].pid
+        let status = std.sys.Fs.read_text("/proc/$pid/status") ?? ""
+        if uid_of(status) != me { continue }
+        // Chrome wipes its environment, so the arguments tell whether it has a window.
+        let browser = is_browser(procs[root].name)
+        let args = if browser { std.sys.Fs.read_text("/proc/$pid/cmdline") ?? "" } else { "" }
+        let env = if browser { "" } else { std.sys.Fs.read_text("/proc/$pid/environ") ?? "" }
+        let (kinds, owner) = env_marks(env)
+        // An agent can leave a launcher whose browser is still open: that one must stay.
+        let windows = [std.sys.Fs.read_text("/proc/${procs[i].pid}/cmdline") ?? "" for i in launched_browsers(procs, root)]
+        let session = left_by(procs[root], kinds, owner, headless_of(args), own_browser(windows), procs)
+        if session.len() == 0 { continue }
+        let left = Agent {
+            name: procs[root].name.clone(), pid, start: procs[root].start, state: "leftover",
+            rss_kb: anon_swap_kb(status), session,
+            cpu: cpu_of(procs[root], last, elapsed_ms),
+            minutes: std.u64.saturating_sub(uptime, procs[root].start) / 6000,
+            project: project_of(std.sys.Fs.read_link("/proc/$pid/cwd") ?? "", home),
+        }
+        for i in running_below(procs, root) {
+            left.rss_kb += anon_swap_kb(std.sys.Fs.read_text("/proc/${procs[i].pid}/status") ?? "")
+            left.cpu += cpu_of(procs[i], last, elapsed_ms)
+            left.helpers += 1
+        }
+        out.push(left)
+    }
+    out
+}
+
+/// Stops a leftover: reads `/proc` again, and only signals the same process when it is still a
+/// leftover by the same rules. Terminates the root and what it started, never anything else.
+priv fn stop(a: Agent) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let ids: Vec<str> = pids() ?? []
+    let procs = procs_of(ids)
+    let me = uid_of(std.sys.Fs.read_text("/proc/self/status") ?? "")
+    let uptime = uptime_ticks(std.sys.Fs.read_text("/proc/uptime") ?? "")
+    // Only whether the same process is still a leftover matters here, not the figures.
+    let found = find_leftovers(procs, Map.new(), 0, me, uptime, home)
+    if !still_leftover(found, a) { return "Not stopped: it is no longer a leftover" }
+    let at: Option<u64> = .None
+    for i in 0..procs.len() { if procs[i].pid == a.pid { at = .Some(i) } }
+    let .Some(root) = at else { return "Not stopped: it has exited" }
+    let sent: u64 = 0
+    for i in tree_of(procs, root) {
+        // A pid of 0 or 1 signals a process group or init instead of a program.
+        if procs[i].pid <= 1 { continue }
+        if (try std.sys.Process.kill(procs[i].pid, std.sys.Signal.Term.number())).ok() is .Some(_) { sent += 1 }
+    }
+    if sent == 0 { return "Not stopped: the system refused" }
+    let more = if a.helpers > 0 { " and ${a.helpers} ${if a.helpers == 1 { "program" } else { "programs" }} it started" } else { "" }
+    "Stopped ${a.name}$more in ${a.project}, freeing ${size(a.rss_kb)}"
+}
+
 /// Carries out what the last key asked for.
 priv fn perform(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let request = s.request
@@ -810,6 +1086,7 @@ priv fn perform(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
             std.Malformed { .. } | std.json.Bad { .. } => "Not removed: unreadable parked list"
         }
         .Copy => copy_command(a)
+        .Stop => stop(a)
         .Nothing => ""
     }
     s.notice = move notice
@@ -822,11 +1099,7 @@ priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     let tcp = std.sys.Fs.read_text("/proc/net/tcp")?
     // Missing when IPv6 is disabled.
     let tcp6 = std.sys.Fs.read_text("/proc/net/tcp6") ?? ""
-    let procs: Vec<Proc> = []
-    for pid in ids {
-        // A process can exit at any point during the scan; it is then left out.
-        if parse_proc(std.sys.Fs.read_text("/proc/$pid/stat") ?? "") is .Some(p) { procs.push(p.clone()) }
-    }
+    let procs = procs_of(ids)
     // Reading every open file of every process is the slow part, so only do it when a listening
     // socket opened or closed, or an owner exited and left its socket to another process.
     let sockets = "${listening(tcp)}${listening(tcp6)}"
@@ -906,6 +1179,10 @@ priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
         }
     }
     add_parked(mut agents, parked, home, wall)
+    let me = uid_of(std.sys.Fs.read_text("/proc/self/status") ?? "")
+    let uptime = uptime_ticks(std.sys.Fs.read_text("/proc/uptime") ?? "")
+    let left = find_leftovers(procs, s.last_ticks, elapsed_ms, me, uptime, home)
+    for a in move left { agents.push(a) }
     sort_agents(mut agents)
     s.agents = move agents
     s.last_time = now
@@ -939,7 +1216,8 @@ priv fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
 /// window size does it, and has the size read again too.
 priv fn repaint() needs { std.sys.Fs, std.sys.Process } {
     if parse_proc(std.sys.Fs.read_text("/proc/self/stat") ?? "") is .Some(me) {
-        std.sys.Process.kill(me.pid, SIGWINCH) catch { std.os.Errno { .. } => () }
+        // The signal reaches the loop, unless the process has already ended.
+        std.sys.Process.kill(me.pid, SIGWINCH) ?? ()
     }
 }
 
@@ -1116,14 +1394,22 @@ priv fn draw_agents(mut s: State, mut v: tui.View<Msg>, rows: u64) {
     let idle: u64 = 0
     let idle_kb: u64 = 0
     let parked: u64 = 0
+    let left: u64 = 0
+    let left_kb: u64 = 0
     for a in s.agents {
         if a.state == "parked" { parked += 1 }
+        if a.state == "leftover" {
+            left += 1
+            left_kb += a.rss_kb
+        }
         if a.state == "idle" {
             idle += 1
             idle_kb += a.rss_kb
         }
     }
-    v.text(" AI agents: ${s.agents.len() - parked}, $idle idle using ${size(idle_kb)}${if parked > 0 { ", $parked parked" } else { "" }}", .{ bold: true, foreground: th.title.foreground })
+    let leftovers = if left > 0 { ", $left leftover using ${size(left_kb)}" } else { "" }
+    let parked_ones = if parked > 0 { ", $parked parked" } else { "" }
+    v.text(" AI agents: ${s.agents.len() - parked - left}, $idle idle using ${size(idle_kb)}$leftovers$parked_ones", .{ bold: true, foreground: th.title.foreground })
     let cols: Vec<tui.kit.TableCol> = [
         tui.kit.TableCol { title: " State", width: .fixed(9) },
         tui.kit.TableCol { title: "For", width: .fixed(7), align: .End },
@@ -1141,7 +1427,7 @@ priv fn draw_agents(mut s: State, mut v: tui.View<Msg>, rows: u64) {
         tui.kit.table_row(mut v, i, i == s.agent_table.selected, 1) { mut v =>
             let known = s.agents[i].state.len() > 0
             let running = s.agents[i].state != "parked"
-            let state_ink = if !running { th.quiet } else if s.agents[i].state == "idle" { pen(0xd1bc8c) } else if s.agents[i].state == "working" { th.ok } else { th.quiet }
+            let state_ink = if s.agents[i].state == "leftover" { th.warn } else if !running { th.quiet } else if s.agents[i].state == "idle" { pen(0xd1bc8c) } else if s.agents[i].state == "working" { th.ok } else { th.quiet }
             let ink = th.text
             tui.kit.table_cell(mut v, if known { " ${s.agents[i].state}" } else { " unknown" }, cols[0], state_ink.foreground, state_ink.attributes)
             tui.kit.table_cell(mut v, if known && s.agents[i].state != "server" { duration(s.agents[i].minutes) } else { "" }, cols[1], ink.foreground, ink.attributes)
@@ -1193,9 +1479,16 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         }
         v.spacer(.Fill, .Fill)
         if s.asking && s.target is .Some(a) {
+            let leftover = a.state == "leftover"
             let helpers = if a.helpers > 0 { ", which has ${a.helpers} ${if a.helpers == 1 { "program" } else { "programs" }} running" } else { "" }
-            v.text(" Close ${a.name} in ${a.project}$helpers? Frees ${size(a.rss_kb)}", .{ bold: true, foreground: th.warn.foreground })
-            v.text(" y close, can be continued later   any other key no", .{ foreground: th.quiet.foreground })
+            v.text(" ${if leftover { "Stop" } else { "Close" }} ${a.name} in ${a.project}$helpers? Frees ${size(a.rss_kb)}", .{ bold: true, foreground: th.warn.foreground })
+            if leftover {
+                // Chrome has no environment to tell who started it, so an agent may still use it.
+                let unsure = if a.session == "headless browser" && agent_runs(s.agents) { ", but an agent may still be using it" } else { "" }
+                v.text(" y stop$unsure   any other key no", .{ foreground: th.quiet.foreground })
+            } else {
+                v.text(" y close, can be continued later   any other key no", .{ foreground: th.quiet.foreground })
+            }
             return
         }
         if s.error.len() > 0 || s.notice.len() == 0 {
@@ -1204,12 +1497,13 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
             // Wrapped, so that a long command can still be selected whole.
             v.text(s.notice, .{ width: .Fill, wrap: true })
         }
+        let selected = selected_state(s)
         let keys = match s.screen {
             .Ports => "Tab programs"
             .Programs => "Tab agents   m by memory   c by CPU"
-            .Agents => if s.agents.len() > 0 && s.agents[std.num.min(s.agent_table.selected, s.agents.len() - 1)].state == "parked" {
-                "Enter copy command   x forget   Tab ports"
-            } else { "x park   Tab ports" }
+            .Agents => if selected == "parked" { "Enter copy command   x forget   Tab ports" }
+                else if selected == "leftover" { "x stop   Tab ports" }
+                else { "x park   Tab ports" }
         }
         v.text(" $keys   ↑↓ move   ? help   q quit", .{ foreground: th.quiet.foreground })
     }
@@ -1225,7 +1519,11 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
     }
     if s.asking {
         s.asking = false
-        if tui.matches_chord(tui.chord('y', 0), ev) { s.request = .Park }
+        if tui.matches_chord(tui.chord('y', 0), ev) {
+            let leftover = false
+            if s.target is .Some(a) { leftover = a.state == "leftover" }
+            s.request = if leftover { .Stop } else { .Park }
+        }
         return .Redraw
     }
     if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
@@ -1271,7 +1569,16 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
 /// `x` or Enter on the selected agent.
 priv fn choose(mut s: State, x: bool) {
     let i = s.agent_table.selected
-    let parked = s.agents[i].state == "parked"
+    let state = s.agents[i].state.clone()
+    if state == "leftover" {
+        // Enter does nothing: a leftover is stopped only when `x` has asked for it.
+        if x {
+            s.target = .Some(copy_agent(s.agents[i]))
+            s.asking = true
+        }
+        return
+    }
+    let parked = state == "parked"
     if parked {
         s.request = if x { .Forget } else { .Copy }
     } else if !x {
@@ -1291,12 +1598,31 @@ priv fn choose(mut s: State, x: bool) {
         s.notice = "Refused: this agent has an unexpected session ID"
         return
     }
-    s.target = .Some(Agent {
-        name: s.agents[i].name.clone(), pid: s.agents[i].pid, start: s.agents[i].start,
-        rss_kb: s.agents[i].rss_kb, session: s.agents[i].session.clone(),
-        project: s.agents[i].project.clone(), model: s.agents[i].model.clone(),
-        id: s.agents[i].id.clone(), cwd: s.agents[i].cwd.clone(), helpers: s.agents[i].helpers,
-    })
+    s.target = .Some(copy_agent(s.agents[i]))
+}
+
+/// A copy of a row for the question: the list can reorder before the answer.
+priv fn copy_agent(a: Agent) -> Agent {
+    Agent {
+        name: a.name.clone(), pid: a.pid, start: a.start, rss_kb: a.rss_kb, cpu: a.cpu,
+        state: a.state.clone(), minutes: a.minutes, session: a.session.clone(),
+        project: a.project.clone(), model: a.model.clone(), transcript_len: a.transcript_len,
+        id: a.id.clone(), cwd: a.cwd.clone(), helpers: a.helpers,
+    }
+}
+
+/// The state of the selected agent row, "" when there is none.
+priv fn selected_state(s: State) -> str {
+    if s.agents.len() == 0 { return "" }
+    s.agents[std.num.min(s.agent_table.selected, s.agents.len() - 1)].state.clone()
+}
+
+/// Whether an agent runs now, and so may still be using a browser it started.
+priv fn agent_runs(agents: Vec<Agent>) -> bool {
+    for a in agents {
+        if a.pid > 0 && a.state != "leftover" && a.state != "parked" { return true }
+    }
+    false
 }
 
 pub fn main() -> u8 {

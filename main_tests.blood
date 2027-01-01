@@ -465,7 +465,7 @@ test "x asks before stopping a leftover, and only y stops it" {
     assert on_key(mut state, app.feed_bytes(b"\r")[0]) is .Redraw
     assert !state.asking && state.request == .Nothing
     app.draw { mut v => draw(mut state, mut v) }
-    assert app.contains("x stop") && !app.contains("x park") && !app.contains("Enter copy")
+    assert app.contains("x stop") && !app.contains("x park") && !app.contains("enter copy")
     on_key(mut state, app.feed_bytes(b"x")[0])
     on_key(mut state, app.feed_bytes(b"y")[0])
     assert state.request == .Stop

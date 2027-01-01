@@ -1441,6 +1441,18 @@ priv fn draw_agents(mut s: State, mut v: tui.View<Msg>, rows: u64) {
     }
 }
 
+/// The bottom line: bright keys, quiet labels, a dot between them.
+priv fn key_hints(mut v: tui.View<Msg>, hints: [(str, str)]) {
+    let th = v.theme()
+    v.row(.{ padding: .x(1) }) { mut v =>
+        for i in 0..hints.len() {
+            if i > 0 { v.text(" · ", .{ foreground: th.border }) }
+            v.text(hints[i].0, .{ bold: true, foreground: th.text.foreground })
+            v.text(" ${hints[i].1}", .{ foreground: th.quiet.foreground })
+        }
+    }
+}
+
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     let th = v.theme()
     let rows = std.u64.saturating_sub(v.height().to_u64(), CHROME_ROWS)
@@ -1469,7 +1481,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         if s.help {
             v.row(.{ padding: .x(1) }) { mut v => v.text(HELP) }
             v.spacer(.Fill, .Fill)
-            v.text(" any key closes this help", .{ foreground: th.quiet.foreground })
+            key_hints(mut v, [("any key", "closes this help")])
             return
         }
         match s.screen {
@@ -1485,9 +1497,9 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
             if leftover {
                 // Chrome has no environment to tell who started it, so an agent may still use it.
                 let unsure = if a.session == "headless browser" && agent_runs(s.agents) { ", but an agent may still be using it" } else { "" }
-                v.text(" y stop$unsure   any other key no", .{ foreground: th.quiet.foreground })
+                key_hints(mut v, [("y", "stop$unsure"), ("any other key", "no")])
             } else {
-                v.text(" y close, can be continued later   any other key no", .{ foreground: th.quiet.foreground })
+                key_hints(mut v, [("y", "close, can be continued later"), ("any other key", "no")])
             }
             return
         }
@@ -1498,14 +1510,15 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
             v.text(s.notice, .{ width: .Fill, wrap: true })
         }
         let selected = selected_state(s)
-        let keys = match s.screen {
-            .Ports => "Tab programs"
-            .Programs => "Tab agents   m by memory   c by CPU"
-            .Agents => if selected == "parked" { "Enter copy command   x forget   Tab ports" }
-                else if selected == "leftover" { "x stop   Tab ports" }
-                else { "x park   Tab ports" }
+        match s.screen {
+            .Ports => key_hints(mut v, [("tab", "programs"), ("↑↓", "move"), ("?", "help"), ("q", "quit")])
+            .Programs => key_hints(mut v, [("m", "by memory"), ("c", "by CPU"), ("tab", "agents"), ("↑↓", "move"), ("?", "help"), ("q", "quit")])
+            .Agents => if selected == "parked" {
+                key_hints(mut v, [("enter", "copy command"), ("x", "forget"), ("tab", "ports"), ("↑↓", "move"), ("?", "help"), ("q", "quit")])
+            } else {
+                key_hints(mut v, [("x", if selected == "leftover" { "stop" } else { "park" }), ("tab", "ports"), ("↑↓", "move"), ("?", "help"), ("q", "quit")])
+            }
         }
-        v.text(" $keys   ↑↓ move   ? help   q quit", .{ foreground: th.quiet.foreground })
     }
 }
 

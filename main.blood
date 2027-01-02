@@ -4,8 +4,11 @@ const REFRESH_NS: u64 = 2_000_000_000
 const PULSE_CELLS: u64 = 24
 const FRAME_MS: u64 = 100
 const TOP_PROGRAMS: u64 = 5
+/// Width of the figures after a bar, as in `13.7 GB / 15.3 GB`.
+const FIGURES: u64 = 20
+const SAND: u32 = 0xd1bc8c
 /// Rows a screen needs besides its table: status bar, memory bars, pressure, title, table header, error, hints.
-const CHROME_ROWS: u64 = 10
+const CHROME_ROWS: u64 = 11
 /// How much of a transcript's end is searched for the model name.
 const TAIL_BYTES: u64 = 262_144
 /// An orphan can be a leftover only from this old: 10 minutes, in the 1/100 s of `/proc/PID/stat`.
@@ -69,7 +72,9 @@ pub struct Agent {
     name: str
     pid: u64
     start: u64
+    /// Its own memory, also what is swapped out. `swap_kb` is the swapped part of it.
     rss_kb: u64 = 0
+    swap_kb: u64 = 0
     cpu: u64 = 0
     state: str = ""
     minutes: u64 = 0
@@ -748,13 +753,20 @@ priv fn uid_of(text: str) -> u64 {
 
 /// The memory only this process costs: anonymous and swapped. `VmRSS` would also count the pages a
 /// browser shares with its helpers once for each of them.
-priv fn anon_swap_kb(text: str) -> u64 {
-    let kb: u64 = 0
+priv fn anon_swap_kb(text: str) -> u64 { status_kb(text, "RssAnon:") + status_kb(text, "VmSwap:") }
+
+/// One figure of `/proc/PID/status`, 0 when it is missing.
+priv fn status_kb(text: str, field: str) -> u64 {
     for line in text.lines() {
         let cols = std.text.split_whitespace(line)
-        if cols.len() >= 2 && (cols[0] == "RssAnon:" || cols[0] == "VmSwap:") { kb += std.num.parse_u64(cols[1]) ?? 0 }
+        if cols.len() >= 2 && cols[0] == field { return std.num.parse_u64(cols[1]) ?? 0 }
     }
-    kb
+    0
+}
+
+priv fn add_memory(mut a: Agent, status: str) {
+    a.rss_kb += anon_swap_kb(status)
+    a.swap_kb += status_kb(status, "VmSwap:")
 }
 
 /// `/proc/uptime` (`12345.67 99999.99`) in 1/100 s, the unit of the start times in `/proc/PID/stat`.
@@ -1030,13 +1042,14 @@ priv fn find_leftovers(procs: Vec<Proc>, last: Map<u64, u64>, elapsed_ms: u64, m
         if session.len() == 0 { continue }
         let left = Agent {
             name: procs[root].name.clone(), pid, start: procs[root].start, state: "leftover",
-            rss_kb: anon_swap_kb(status), session,
+            session,
             cpu: cpu_of(procs[root], last, elapsed_ms),
             minutes: std.u64.saturating_sub(uptime, procs[root].start) / 6000,
             project: project_of(std.sys.Fs.read_link("/proc/$pid/cwd") ?? "", home),
         }
+        add_memory(mut left, status)
         for i in running_below(procs, root) {
-            left.rss_kb += anon_swap_kb(std.sys.Fs.read_text("/proc/${procs[i].pid}/status") ?? "")
+            add_memory(mut left, std.sys.Fs.read_text("/proc/${procs[i].pid}/status") ?? "")
             left.cpu += cpu_of(procs[i], last, elapsed_ms)
             left.helpers += 1
         }
@@ -1137,6 +1150,15 @@ priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     let elapsed_ms = if s.last_time == 0 { 0 } else { (now - s.last_time) / 1_000_000 }
     s.programs = by_program(procs, s.last_ticks, elapsed_ms)
     let agents = find_agents(procs, s.last_ticks, elapsed_ms)
+    // `/proc/PID/stat` counts shared pages in every process, so the slices of the bars would not
+    // add up, and closing an agent would free less than promised.
+    for a in mut agents {
+        a.rss_kb = 0
+        for i in 0..procs.len() {
+            if procs[i].pid != a.pid { continue }
+            for j in tree_of(procs, i) { add_memory(mut a, std.sys.Fs.read_text("/proc/${procs[j].pid}/status") ?? "") }
+        }
+    }
     let wall = std.sys.Clock.wall().ns.to_u64() / 1_000_000
     let folders = [std.sys.Fs.read_link("/proc/${a.pid}/cwd") ?? "" for a in agents]
     let kinds = [a.name.clone() for a in agents]
@@ -1249,28 +1271,89 @@ priv fn badge(th: tui.Theme) -> tui.TextOptions {
     tui.TextOptions { background: th.accent.foreground, foreground: th.base, bold: true }
 }
 
-/// From 75% the label becomes a badge, and from 90% the bar is lighter too. The figures are
-/// written into the bar's right end, over its filled part or over the hatched rest.
-priv fn bar(mut v: tui.View<Msg>, label: str, used: u64, total: u64) {
+/// A part of a bar: what one agent uses, or with an empty `state` what everything else does.
+pub struct Slice { state: str, kb: u64, chosen: bool = false }
+
+/// Everything else first, then the agents by state. They add up to `used`.
+priv fn slices(agents: Vec<Agent>, chosen: Option<u64>, swap: bool, used: u64) -> Vec<Slice> {
+    let out: Vec<Slice> = [Slice { state: "", kb: 0 }]
+    let known: u64 = 0
+    for state in ["working", "idle", "leftover"] {
+        for i in 0..agents.len() {
+            if agents[i].state != state { continue }
+            let kb = if swap { agents[i].swap_kb } else { std.u64.saturating_sub(agents[i].rss_kb, agents[i].swap_kb) }
+            known += kb
+            out.push(Slice { state: agents[i].state.clone(), kb, chosen: chosen is .Some(c) && c == i })
+        }
+    }
+    out[0].kb = std.u64.saturating_sub(used, known)
+    out
+}
+
+/// The colours the states have in the list, brighter for the selected agent.
+priv fn slice_color(state: str, chosen: bool) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.hex(match state {
+        "working" => if chosen { 0xffffff } else { 0xb4b1ae }
+        "idle" => if chosen { SAND } else { 0x94835f }
+        "leftover" => if chosen { 0xff4157 } else { 0xa31a2e }
+        _ => 0x4a4a4a
+    })
+}
+
+/// The cell where `kb` ends in a bar of `cells`.
+priv fn cell_of(kb: u64, total: u64, cells: u64) -> u64 {
+    if total == 0 { 0 } else { (std.num.min(kb, total) * cells + total / 2) / total }
+}
+
+/// The bar without its label and figures.
+priv fn bar_cells(width: u16) -> u64 { std.u64.saturating_sub(width.to_u64(), 11 + FIGURES) }
+
+/// From 75% the label becomes a badge. The rest of the bar is hatched.
+priv fn bar(mut v: tui.View<Msg>, label: str, used: u64, total: u64, parts: Vec<Slice>) {
     let th = v.theme()
-    let pm = permille(used, total).to_u64()
-    let figures = " ${size(used)} / ${size(total)} "
-    // The label with its gap, and the padding on both sides, are not part of the bar.
-    let cells = std.num.max(std.u64.saturating_sub(v.width().to_u64(), 11), figures.len())
-    let blank = cells - figures.len()
-    let filled = cells * pm / 1000
-    let full = ""
-    let hatched = ""
-    for i in 0..blank { if i < filled { full.push(" ") } else { hatched.push("╱") } }
-    let over = std.u64.saturating_sub(filled, blank)
-    full.push(figures[0..over])
-    let fill = if pm >= 900 { th.danger.foreground } else { th.accent.foreground }
+    let cells = bar_cells(v.width())
     v.row(.{ width: .Fill }) { mut v =>
-        v.text(label, if pm >= 750 { badge(th) } else { tui.TextOptions { bold: true } })
+        v.text(label, if permille(used, total) >= 750 { badge(th) } else { tui.TextOptions { bold: true } })
         v.spacer(.fixed(9 - label.len().to_u16()), .fixed(1))
-        v.text(full, .{ background: fill, foreground: th.base, bold: true })
-        v.text(hatched, .{ foreground: th.border })
-        v.text(figures[over..], .{ foreground: th.text.foreground, bold: true })
+        let kb: u64 = 0
+        let at: u64 = 0
+        for p in parts {
+            kb += p.kb
+            let end = cell_of(kb, total, cells)
+            if end > at { v.text(" ".repeat(end - at), .{ background: slice_color(p.state, p.chosen) }) }
+            at = end
+        }
+        v.text("╱".repeat(cells - at), .{ foreground: th.border })
+        v.text("${size(used)} / ${size(total)}", .{ width: .fixed(FIGURES.to_u16()), align: .End, bold: true })
+    }
+}
+
+/// Below the memory bar: a mark under the selected agent's slice with what closing it frees, or
+/// what the colours mean when no slice is selected.
+priv fn bar_note(s: State, mut v: tui.View<Msg>, parts: Vec<Slice>) {
+    let th = v.theme()
+    let cells = bar_cells(v.width())
+    let kb: u64 = 0
+    for p in parts {
+        let from = cell_of(kb, s.memory.total, cells)
+        kb += p.kb
+        if !p.chosen { continue }
+        let a = s.agents[std.num.min(s.agent_table.selected, s.agents.len() - 1)]
+        let closable = a.state == "leftover" || (a.state == "idle" && a.name == "claude")
+        let marks = std.num.max(std.u64.saturating_sub(cell_of(kb, s.memory.total, cells), from), 1)
+        v.row(.{ width: .Fill }) { mut v =>
+            v.spacer(.fixed((9 + from).to_u16()), .fixed(1))
+            v.text("▔".repeat(marks), .{ foreground: slice_color(p.state, true) })
+            v.text(" ${if closable { "x frees" } else { "uses" }} ${size(a.rss_kb)}", .{ foreground: th.text.foreground })
+        }
+        return
+    }
+    v.row(.{ width: .Fill }) { mut v =>
+        v.spacer(.fixed(9), .fixed(1))
+        for state in ["", "working", "idle", "leftover"] {
+            v.text("■", .{ foreground: slice_color(state, false) })
+            v.text(" ${if state == "" { "other" } else { state }}   ", .{ foreground: th.quiet.foreground })
+        }
     }
 }
 
@@ -1427,7 +1510,7 @@ priv fn draw_agents(mut s: State, mut v: tui.View<Msg>, rows: u64) {
         tui.kit.table_row(mut v, i, i == s.agent_table.selected, 1) { mut v =>
             let known = s.agents[i].state.len() > 0
             let running = s.agents[i].state != "parked"
-            let state_ink = if s.agents[i].state == "leftover" { th.warn } else if !running { th.quiet } else if s.agents[i].state == "idle" { pen(0xd1bc8c) } else if s.agents[i].state == "working" { th.ok } else { th.quiet }
+            let state_ink = if s.agents[i].state == "leftover" { th.warn } else if !running { th.quiet } else if s.agents[i].state == "idle" { pen(SAND) } else if s.agents[i].state == "working" { th.ok } else { th.quiet }
             let ink = th.text
             tui.kit.table_cell(mut v, if known { " ${s.agents[i].state}" } else { " unknown" }, cols[0], state_ink.foreground, state_ink.attributes)
             tui.kit.table_cell(mut v, if known && s.agents[i].state != "server" { duration(s.agents[i].minutes) } else { "" }, cols[1], ink.foreground, ink.attributes)
@@ -1474,8 +1557,15 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
             v.text("${decimal(s.load.now)} ${trend(s.load)}", .{ bold: true, foreground: if over { th.danger.foreground } else { th.text.foreground } })
         }
         v.col(.{ padding: .all(1), width: .Fill }) { mut v =>
-            bar(mut v, "Memory", std.u64.saturating_sub(s.memory.total, s.memory.available), s.memory.total)
-            bar(mut v, "Swap", std.u64.saturating_sub(s.memory.swap_total, s.memory.swap_free), s.memory.swap_total)
+            let used = std.u64.saturating_sub(s.memory.total, s.memory.available)
+            let swapped = std.u64.saturating_sub(s.memory.swap_total, s.memory.swap_free)
+            let chosen: Option<u64> = if s.screen == .Agents && !s.help && s.agents.len() > 0 {
+                .Some(std.num.min(s.agent_table.selected, s.agents.len() - 1))
+            } else { .None }
+            let parts = slices(s.agents, chosen, false, used)
+            bar(mut v, "Memory", used, s.memory.total, parts)
+            bar_note(s, mut v, parts)
+            bar(mut v, "Swap", swapped, s.memory.swap_total, slices(s.agents, chosen, true, swapped))
             pressure_row(s, mut v)
         }
         if s.help {
@@ -1617,7 +1707,7 @@ priv fn choose(mut s: State, x: bool) {
 /// A copy of a row for the question: the list can reorder before the answer.
 priv fn copy_agent(a: Agent) -> Agent {
     Agent {
-        name: a.name.clone(), pid: a.pid, start: a.start, rss_kb: a.rss_kb, cpu: a.cpu,
+        name: a.name.clone(), pid: a.pid, start: a.start, rss_kb: a.rss_kb, swap_kb: a.swap_kb, cpu: a.cpu,
         state: a.state.clone(), minutes: a.minutes, session: a.session.clone(),
         project: a.project.clone(), model: a.model.clone(), transcript_len: a.transcript_len,
         id: a.id.clone(), cwd: a.cwd.clone(), helpers: a.helpers,

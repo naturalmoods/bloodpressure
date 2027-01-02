@@ -246,15 +246,47 @@ test "? opens the help, and any key closes it" {
     assert !app.contains("Heartbeat") && app.contains("? help")
 }
 
-test "the figures stay whole inside the bar, wherever its filled part ends" {
+test "the figures stay whole beside the bar, however full it is" {
     for available in [0u64, 1_677_721, 8_000_000, 16_117_760] {
         let state = State { memory: Memory { total: 16_117_760, available, swap_total: 0 } }
         for width in [80u16, 112] {
             let app = tui.TestApp.new<Msg>(width, 24)
             app.draw { mut v => draw(mut state, mut v) }
             assert app.row(2).contains("${size(16_117_760 - available)} / 15.3 GB")
-            assert app.row(3).contains("0 MB / 0 MB")
+            assert app.row(4).contains("0 MB / 0 MB")
         }
+    }
+}
+
+test "the bars are cut up by who uses them, and the selected agent is marked" {
+    let agents: Vec<Agent> = [
+        Agent { name: "claude", pid: 2, start: 1, rss_kb: 300, swap_kb: 100, state: "idle" },
+        Agent { name: "codex", pid: 3, start: 1, rss_kb: 100, state: "working" },
+        Agent { name: "node", pid: 4, start: 1, rss_kb: 50, state: "leftover" },
+        Agent { name: "pi", pid: 5, start: 1, rss_kb: 70 },
+    ]
+    let parts = slices(agents, .Some(0), false, 600)
+    // An agent of unknown state stays in the rest.
+    assert [p.kb for p in parts] == [250, 100, 200, 50]
+    assert parts[2].state == "idle" && parts[2].chosen && !parts[1].chosen
+    assert [p.kb for p in slices(agents, .None, true, 150)] == [50, 0, 100, 0]
+    // More than is used, as when the figures are not from the same moment.
+    assert slices(agents, .None, false, 10)[0].kb == 0
+    assert cell_of(5, 0, 40) == 0 && cell_of(50, 100, 40) == 20 && cell_of(900, 100, 40) == 40
+
+    let state = State { agents: move agents, memory: Memory { total: 1000, available: 400 } }
+    for width in [60u16, 80, 140] {
+        let app = tui.TestApp.new<Msg>(width, 24)
+        state.agent_table.selected = 0
+        app.draw { mut v => draw(mut state, mut v) }
+        assert app.row(3).contains("▔ x frees 0 MB")
+        state.agent_table.selected = 1
+        app.draw { mut v => draw(mut state, mut v) }
+        assert app.row(3).contains("▔ uses 0 MB")
+        // No slice of its own: the colours are explained instead.
+        state.agent_table.selected = 3
+        app.draw { mut v => draw(mut state, mut v) }
+        assert app.row(3).contains("other") && app.row(3).contains("leftover")
     }
 }
 
@@ -426,7 +458,7 @@ test "a leftover's memory is its own, and stopping looks again" {
     let status = "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t 2048 kB\nRssAnon:\t 1000 kB\nVmSwap:\t 24 kB\n"
     assert uid_of(status) == 1000
     assert anon_swap_kb(status) == 1024
-    assert uid_of("Name:\tkworker/0:1\n") == 0 && anon_swap_kb("VmRSS:\t 900 kB\n") == 0
+    assert uid_of("Name:\tkworker/0:1\n") == 0 && anon_swap_kb("VmRSS:\t 900 kB\n") == 0 && status_kb("VmSwap:\t 7 kB\n", "VmSwap:") == 7
     assert uptime_ticks("12345.67 40000.00\n") == 1_234_567 && uptime_ticks("") == 0
 
     let found: Vec<Agent> = [Agent { name: "node", pid: 30, start: 39_000, state: "leftover" }]

@@ -223,11 +223,23 @@ test "instances changing the parked list at once lose nothing" {
     }
 }
 
-test "the pulse moves left and beats faster under pressure" {
-    assert trace(0, 6, 8) == "▂▁█▁▃▁▂▁"
-    assert trace(1, 6, 8) == "▁█▁▃▁▂▁█"
+test "the heart beats faster under pressure, and the curve keeps the last 10 minutes" {
     assert beat_period(Pressure {}) == 12 && beat_period(Pressure { memory: Stall { some: 1000 } }) == 6
     assert beat_period(Pressure { cpu: Stall { some: 150 } }) == 9 && beat_period(Pressure { disk: Stall { some: 300 } }) == 6
+
+    let state = State {}
+    record(mut state, Pressure { cpu: Stall { some: 150 } }, 1)
+    // The same 10 seconds are not taken twice.
+    record(mut state, Pressure {}, 2_000_000_000)
+    assert state.history == [Sample { most: 150, short: false }]
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.row(0).contains("·▄ 6 min") && app.row(0).contains("load 0.0")
+    for i in 1..70u64 { record(mut state, Pressure { memory: Stall { some: 1000 } }, 1 + i * SAMPLE_NS) }
+    assert state.history.len() == 60 && state.history[0].short
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.row(0).contains("██ 6 min") && !app.row(0).contains("·")
+    assert level(0) == "▁" && curve_cells(40) == 0 && curve_cells(200) == 60
 }
 
 test "? opens the help, and any key closes it" {

@@ -231,15 +231,15 @@ test "the heart beats faster under pressure, and the curve keeps the last 10 min
     record(mut state, Pressure { cpu: Stall { some: 150 } }, 1)
     // The same 10 seconds are not taken twice.
     record(mut state, Pressure {}, 2_000_000_000)
-    assert state.history == [Sample { most: 150, short: false }]
+    assert state.history == [150]
     let app = tui.TestApp.new<Msg>(80, 24)
     app.draw { mut v => draw(mut state, mut v) }
-    assert app.row(0).contains("·▄ 6 min") && app.row(0).contains("load 0.0")
+    assert app.row(0).contains(" 6 min") && app.row(0).contains("load 0.0")
     for i in 1..70u64 { record(mut state, Pressure { memory: Stall { some: 1000 } }, 1 + i * SAMPLE_NS) }
-    assert state.history.len() == 60 && state.history[0].short
+    assert state.history.len() == 60 && state.history[0] == 1000
     app.draw { mut v => draw(mut state, mut v) }
-    assert app.row(0).contains("██ 6 min") && !app.row(0).contains("·")
-    assert level(0) == "▁" && curve_cells(40) == 0 && curve_cells(200) == 60
+    assert app.row(0).contains("██ 6 min") && !app.row(0).contains("▁")
+    assert level(0) == 0 && level(150) == 3 && level(1000) == 7 && curve_cells(40) == 0 && curve_cells(200) == 60
 }
 
 test "? opens the help, and any key closes it" {
@@ -291,10 +291,10 @@ test "the bars are cut up by who uses them, and the selected agent is marked" {
         let app = tui.TestApp.new<Msg>(width, 24)
         state.agent_table.selected = 0
         app.draw { mut v => draw(mut state, mut v) }
-        assert app.row(3).contains("▔ x frees 0 MB")
+        assert app.row(3).contains("└ x frees 0 MB")
         state.agent_table.selected = 1
         app.draw { mut v => draw(mut state, mut v) }
-        assert app.row(3).contains("▔ uses 0 MB")
+        assert app.row(3).contains("└ uses 0 MB")
         // No slice of its own: the colours are explained instead.
         state.agent_table.selected = 3
         app.draw { mut v => draw(mut state, mut v) }

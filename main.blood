@@ -24,7 +24,7 @@ const SIGWINCH: i32 = 28
 const HELP: str = """
 Pressure   % of the last 10 seconds some/all programs had to wait; 0 is good
 Heartbeat  the longer programs wait, the faster it beats
-Curve      the longest wait of memory, disk and CPU; red: memory was short
+Curve      the longest wait of memory, disk and CPU, under the heartbeat
 load       programs running or queued, ↑ rises ↓ falls; red: over CPU threads
 
 Tab        next screen: agents, ports, programs
@@ -119,10 +119,6 @@ pub struct Stall { some: u64 = 0, all: u64 = 0 }
 @derive(Copy)
 pub struct Pressure { memory: Stall = Stall {}, disk: Stall = Stall {}, cpu: Stall = Stall {} }
 
-/// One step of the curve: the longest wait of the three, and whether memory was short.
-@derive(Copy, Eq)
-pub struct Sample { most: u64, short: bool }
-
 /// Tenths of a program running or queued, on average over 1 and 5 minutes.
 @derive(Copy)
 pub struct Load { now: u64 = 0, before: u64 = 0, threads: u64 = 0 }
@@ -140,8 +136,8 @@ pub struct State {
     /// `.None` on a kernel without pressure information.
     pressure: Option<Pressure> = .None
     load: Load = Load {}
-    /// The last pressures, newest at the end.
-    history: Vec<Sample> = []
+    /// What was waited for most, in tenths of a percent, newest at the end.
+    history: Vec<u64> = []
     next_sample: u64 = 0
     error: str = ""
     table: tui.kit.TableState = tui.kit.TableState {}
@@ -1351,10 +1347,9 @@ priv fn bar_note(s: State, mut v: tui.View<Msg>, parts: Vec<Slice>) {
         if !p.chosen { continue }
         let a = s.agents[std.num.min(s.agent_table.selected, s.agents.len() - 1)]
         let closable = a.state == "leftover" || (a.state == "idle" && a.name == "claude")
-        let marks = std.num.max(std.u64.saturating_sub(cell_of(kb, s.memory.total, cells), from), 1)
         v.row(.{ width: .Fill }) { mut v =>
             v.spacer(.fixed((9 + from).to_u16()), .fixed(1))
-            v.text("▔".repeat(marks), .{ foreground: slice_color(p.state, true) })
+            v.text("└", .{ foreground: slice_color(p.state, true) })
             v.text(" ${if closable { "x frees" } else { "uses" }} ${size(a.rss_kb)}", .{ foreground: th.text.foreground })
         }
         return
@@ -1378,26 +1373,37 @@ priv fn record(mut s: State, p: Pressure, now: u64) {
     if now < s.next_sample { return }
     s.next_sample = now + SAMPLE_NS
     if s.history.len() >= SAMPLES { try s.history.remove(0) }
-    s.history.push(Sample { most: most_waited(p), short: p.memory.some >= HIGH_PRESSURE })
+    s.history.push(most_waited(p))
 }
 
-/// The height of the curve, which is full from 30% like the heart's pace.
-priv fn level(tenths: u64) -> str {
-    ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][std.num.min(tenths, 300) * 7 / 300].clone()
+/// The height of the curve, 0 to 7. It is full from 30%, like the heart's pace.
+priv fn level(tenths: u64) -> u64 { std.num.min(tenths, 300) * 7 / 300 }
+
+/// The height of a heartbeat at `step` frames from its start.
+priv fn pulse(step: u64) -> u64 {
+    match step {
+        0 => 1
+        2 => 7
+        4 => 2
+        _ => 0
+    }
 }
 
 /// Cells of the curve that fit between the title and the load, in whole minutes.
 priv fn curve_cells(width: u16) -> u64 { std.num.min(std.u64.saturating_sub(width.to_u64(), 42), SAMPLES) / 6 * 6 }
 
-/// The pressure of the last minutes, red where memory was short. Dots stand for the time before the start.
-priv fn curve(s: State, mut v: tui.View<Msg>) {
+/// The pressure of the last minutes, with the heartbeat running over it from right to left.
+priv fn curve(s: State, mut v: tui.View<Msg>, frame: u64, period: u64) {
     let th = v.theme()
     let cells = curve_cells(v.width())
     if cells == 0 { return }
-    let shown = std.num.min(s.history.len(), cells)
-    v.text("·".repeat(cells - shown), .{ foreground: th.border })
-    for i in s.history.len() - shown..s.history.len() {
-        v.text(level(s.history[i].most), .{ foreground: if s.history[i].short { th.danger.foreground } else { th.quiet.foreground } })
+    let heights = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    for i in 0..cells {
+        // The newest figure is on the right. Before the first one the curve is flat.
+        let back = cells - i
+        let measured = if back <= s.history.len() { level(s.history[s.history.len() - back]) } else { 0 }
+        let step = (frame + i) % period
+        v.text(heights[std.num.max(measured, pulse(step))], .{ foreground: if step == 2 { th.danger.foreground } else { th.accent.foreground } })
     }
     v.text(" ${cells / 6} min", .{ foreground: th.quiet.foreground })
 }
@@ -1567,10 +1573,12 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         v.row(.{ width: .Fill, padding: .x(1) }) { mut v =>
             let period = beat_period(s.pressure ?? Pressure {})
             let frame = v.now() / (FRAME_MS * 1_000_000)
+            // The heart lights up while the spike enters the curve on the right.
+            let beat = (frame + std.num.max(curve_cells(v.width()), 1) - 1) % period
             // Drawn from braille dots: many fonts have a `♥` wider than one cell, which gets cut off.
-            v.text("⠺⡾⠂ ", .{ foreground: if frame % period < 3 { th.danger.foreground } else { ui.tokens.PackedColor.hex(0x7a1828) } })
+            v.text("⠺⡾⠂ ", .{ foreground: if beat >= 2 && beat <= 4 { th.danger.foreground } else { ui.tokens.PackedColor.hex(0x7a1828) } })
             v.text("Blood Pressure ", .{ bold: true })
-            curve(s, mut v)
+            curve(s, mut v, frame, period)
             v.spacer(.Fill, .fixed(1))
             let over = s.load.now > s.load.threads * 10
             v.text("load ", .{ foreground: th.quiet.foreground })

@@ -7,7 +7,7 @@
 *Made-up projects and figures.*
 
 - **Bars:** who holds the memory: working agents in white, idle ones in sand, leftovers in red, everything else in grey. The selected agent's part is marked, with what closing it frees.
-- **Pressure** is how much of the last 10 seconds programs had to wait: `12.6/3.0` means some of them waited 12.6% of the time, all of them 3.0%. Zero is good. The heart beats faster as it rises. The curve at the top shows up to the last 10 minutes of the longest wait of memory, disk and CPU, red where memory was short.
+- **Pressure** is how much of the last 10 seconds programs had to wait: `12.6/3.0` means some of them waited 12.6% of the time, all of them 3.0%. Zero is good. The heart beats faster as it rises. Under the heartbeat at the top, a curve shows up to the last 10 minutes of the longest wait of memory, disk and CPU.
 - **Agents:** state, memory and CPU of Claude Code, Codex, OpenCode, Pi, Muse and agy, with everything they started.
 - **Leftovers:** what an agent started and never closed, such as dev servers, MCP servers and headless browsers still running without a terminal. They are listed as `leftover`, and `x` stops one after asking.
 - **Parking:** `x` closes an idle Claude Code. `Enter` on the parked one copies the command that continues its conversation.

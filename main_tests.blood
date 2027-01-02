@@ -91,6 +91,21 @@ test "agents include their children, and idle ones come first" {
     ], Map.new(), 0)
     assert agents.len() == 3
     assert agents[0].pid == 10 && agents[0].rss_kb == 550
+    let grok = find_agents([
+        Proc { pid: 1, rss_kb: 9, name: "systemd" },
+        Proc { pid: 40, rss_kb: 80, name: "grok", parent: 1, start: 5 },
+        Proc { pid: 41, rss_kb: 20, name: "node", parent: 40 },
+        Proc { pid: 50, rss_kb: 30, name: "agent-host", parent: 1, start: 6 },
+    ], Map.new(), 0)
+    assert grok.len() == 2
+    assert grok[0].name == "grok" && grok[0].rss_kb == 100
+    assert grok[1].name == "grok" && grok[1].pid == 50
+    let vibe = find_agents([
+        Proc { pid: 1, rss_kb: 9, name: "systemd" },
+        Proc { pid: 60, rss_kb: 40, name: "vibe-rs", parent: 1, start: 7 },
+        Proc { pid: 61, rss_kb: 15, name: "vibe-app-server", parent: 60 },
+    ], Map.new(), 0)
+    assert vibe.len() == 1 && vibe[0].name == "vibe" && vibe[0].rss_kb == 55
 
     let json = "{\"pid\":30,\"procStart\":\"99\",\"status\":\"idle\",\"statusUpdatedAt\":60000,\"name\":\"x\",\"extra\":[1]}"
     apply_session(mut agents[2], std.json.decode<Session>(json)?, 7_260_000)
@@ -107,6 +122,16 @@ test "agents include their children, and idle ones come first" {
     let app = tui.TestApp.new<Msg>(110, 30)
     app.draw { mut v => draw(mut state, mut v) }
     assert app.contains("AI agents: 3, 1 idle") && app.contains("working") && app.contains("unknown")
+}
+
+test "a Grok lease names the session, and a turn is the inhibit reason" {
+    let lease = "/home/p/.grok/agent-host/session-leases/44d6b5e0-ea6e-4b5c-b28d-8755609bbac8.lock"
+    assert lease_id(lease) == "44d6b5e0-ea6e-4b5c-b28d-8755609bbac8"
+    assert session_dir(lease) == "/home/p/.grok/agent-host/sessions/44d6b5e0-ea6e-4b5c-b28d-8755609bbac8"
+    assert lease_id("/tmp/other.lock") == ""
+    let meta = std.json.decode<GrokMeta>("{\"title\":\"Review\",\"extra\":1}")?
+    assert meta.title == "Review"
+    assert time_ms("2027-01-02T12:03:08.814150948+00:00") > 0
 }
 
 test "the model is the one of the last real answer" {
@@ -128,7 +153,12 @@ test "memory pressure names the idle agent that frees the most" {
     ]
     assert advice(agents, stall) == "Memory is short: park claude in c to free 300 MB"
     assert advice(agents, Stall { some: 99 }) == ""
-    assert advice([], stall).contains("no Claude is idle")
+    assert advice([], stall).contains("no parkable agent is idle")
+    let with_grok: Vec<Agent> = [
+        Agent { name: "claude", pid: 2, start: 1, rss_kb: 204_800, state: "idle", project: "b" },
+        Agent { name: "grok", pid: 4, start: 1, rss_kb: 409_600, state: "idle", project: "d" },
+    ]
+    assert advice(with_grok, stall) == "Memory is short: park grok in d to free 400 MB"
 
     let state = State { agents: move agents, pressure: .Some(Pressure { memory: stall }) }
     let app = tui.TestApp.new<Msg>(110, 30)
@@ -166,7 +196,7 @@ test "x asks first, and only parks an idle agent with a conversation" {
 }
 
 test "an agent with an unsafe session id is refused" {
-    assert safe_id("9315fede-ef99-43fe-9fca-45938965e40e")
+    assert safe_id("9315fede-ef99-43fe-9fca-45938965e40e") && safe_id("ses_d3d83aab9ffe45IfYwyM8sASbw")
     for id in ["", "ab; touch x", "$(x)", "a\nb", "--help"] {
         assert !safe_id(id)
         for parked in [true, false] {
@@ -194,6 +224,19 @@ test "a parked agent is listed until its conversation runs again" {
     add_parked(mut none, parked, "/home/p", 120_000)
     assert none.len() == 1 && none[0].state == "parked" && none[0].minutes == 2
     assert resume_command(none[0]) == "cd '/home/p/it'\\''s' && claude --resume ab"
+    assert resume_command(Agent { name: "grok", pid: 0, start: 0, cwd: "/home/p/it's", id: "ab" }) == "cd '/home/p/it'\\''s' && grok --resume ab"
+    assert resume_command(Agent { name: "pi", pid: 0, start: 0, cwd: "/home/p", id: "ab" }) == "cd '/home/p' && pi --session ab"
+    assert resume_command(Agent { name: "opencode", pid: 0, start: 0, cwd: "/home/p", id: "ses_ab" }) == "cd '/home/p' && opencode --session ses_ab"
+    assert resume_command(Agent { name: "agy", pid: 0, start: 0, cwd: "/home/p", id: "ab" }) == "cd '/home/p' && agy --resume ab"
+    assert resume_command(Agent { name: "codex", pid: 0, start: 0, cwd: "/home/p", id: "ab" }) == "cd '/home/p' && codex resume ab"
+    assert resume_command(Agent { name: "muse", pid: 0, start: 0, cwd: "/home/p", id: "ab" }) == "cd '/home/p' && muse resume ab"
+    assert resume_command(Agent { name: "vibe", pid: 0, start: 0, cwd: "/home/p", id: "ab" }) == "cd '/home/p' && vibe --resume ab"
+    assert pi_id("/s/2026-12-30T06-37-06-624Z_01a2c5aa-acbf-746c-b997-6c59c08c6d7b.jsonl") == "01a2c5aa-acbf-746c-b997-6c59c08c6d7b"
+    assert codex_id("/s/rollout-2026-12-29T16-41-26-01a2c276-a6cf-7dc3-a33b-d1d09f177461.jsonl") == "01a2c276-a6cf-7dc3-a33b-d1d09f177461"
+    assert muse_id("/m/muse/sessions/2026/12/29/01a2c275-e324-7770-af47-f7403cd9ffa4/session.jsonl") == "01a2c275-e324-7770-af47-f7403cd9ffa4"
+    assert muse_id("/m/muse/sessions/2026/09/14/01a09fad-66f4-71a3-865e-13e9ef5a5b8d/subagent/171514f2-f856-4f06-9814-61208e343aa9/session.jsonl") == "01a09fad-66f4-71a3-865e-13e9ef5a5b8d"
+    assert vibe_lock_id("/h/.vibe/logs/session/active/01a2d66c-b903-700d-bbc5-02d00e70a469.lock") == "01a2d66c-b903-700d-bbc5-02d00e70a469"
+    assert vibe_lock_id("/h/.vibe/logs/session/active/01a2d66c-b903-700d-bbc5-02d00e70a469.lock.json") == ""
 
     // The closed process itself, still exiting: kept, but not listed twice.
     let exiting: Vec<Agent> = [Agent { name: "claude", pid: 7, start: 1, id: "ab" }]
@@ -324,16 +367,48 @@ test "the logs of Codex, Pi and Muse tell whether they work" {
     assert muse_activity("$run$over", false) == .Some(Activity { working: false, since: 1_798_558_889_000 })
     assert muse_activity("{}", false) is .None
 
+    let idle = "{\"session\":{\"status\":{\"type\":\"idle\"},\"updatedAt\":1797522717817,\"title\":\"x\"}}"
+    let busy = "{\"session\":{\"status\":{\"type\":\"running\"},\"updatedAt\":1797522636707,\"title\":\"x\"}}"
+    assert vibe_activity(idle) == .Some(Activity { working: false, since: 1_797_522_717_817 })
+    assert vibe_activity(busy) == .Some(Activity { working: true, since: 1_797_522_636_707 })
+    assert vibe_activity("{}") is .None
+    assert !vibe_tail_working("{\"status\":{\"type\":\"idle\"}}")
+    assert vibe_tail_working("{\"status\":{\"type\":\"idle\"}}{\"status\":{\"type\":\"running\"}}")
+
     assert row_activity("1 1798558886721\n") == .Some(Activity { working: true, since: 1_798_558_886_721 })
     assert row_activity("") is .None
 }
 
 test "an idle agent that cannot be parked is neither suggested nor closed" {
-    let agents: Vec<Agent> = [Agent { name: "codex", pid: 2, start: 1, rss_kb: 900_000, state: "idle", transcript_len: 9, id: "ab" }]
-    assert advice(agents, Stall { some: 500 }).contains("no Claude is idle")
+    let agents: Vec<Agent> = [Agent { name: "gemini", pid: 2, start: 1, rss_kb: 900_000, state: "idle", transcript_len: 9, id: "ab" }]
+    assert advice(agents, Stall { some: 500 }).contains("no parkable agent is idle")
     let state = State { agents: move agents }
     choose(mut state, true)
-    assert !state.asking && state.request == .Nothing && state.notice.contains("Only an idle Claude")
+    assert !state.asking && state.request == .Nothing && state.notice.contains("Only an idle")
+}
+
+test "x asks before parking an idle Codex" {
+    let agents: Vec<Agent> = [Agent { name: "codex", pid: 7, start: 1, rss_kb: 102_400, state: "idle", project: "bp", id: "ab" }]
+    let state = State { agents: move agents }
+    choose(mut state, true)
+    assert state.asking && state.request == .Nothing
+}
+
+test "x asks before parking an idle Pi" {
+    let agents: Vec<Agent> = [Agent { name: "pi", pid: 7, start: 1, rss_kb: 102_400, state: "idle", project: "bp", id: "ab" }]
+    let state = State { agents: move agents }
+    choose(mut state, true)
+    assert state.asking && state.request == .Nothing
+}
+
+test "x asks before parking an idle Grok" {
+    let agents: Vec<Agent> = [Agent { name: "grok", pid: 7, start: 1, rss_kb: 409_600, state: "idle", project: "bp", id: "ab" }]
+    let state = State { agents: move agents }
+    choose(mut state, true)
+    assert state.asking && state.request == .Nothing
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Close grok in bp? Frees 400 MB")
 }
 
 test "paths, sizes and an empty swap" {
@@ -402,6 +477,12 @@ test "the environment says which agents left a process behind" {
     assert codex == ["codex"]
     let (empty, _) = env_marks("")
     assert empty.len() == 0
+    let (grok, _) = env_marks("GROK_AGENT=1\0GROK_SESSION_ID=ab\0")
+    assert grok == ["grok"]
+    let (vibe, _) = env_marks("VIBE_SESSION=1\0")
+    assert vibe == ["vibe"]
+    let (profile, _) = env_marks("GROK_AGENT=reviewer\0")
+    assert profile.len() == 0
     // Claude Code's own variable takes the place of a plain CLAUDECODE; other kinds stay.
     let (both, owner) = env_marks("CLAUDECODE=1\0CODEX_CI=1\0CLAUDE_PID=40\0")
     assert both == ["claude", "codex"] && owner == 40
@@ -416,6 +497,10 @@ test "the environment says which agents left a process behind" {
     assert left_by(root, both, owner, false, false, [proc(1, "systemd", 0, 1)]) == "left by claude"
     // Without Claude Code among the marks the first kind names it.
     assert left_by(root, ["opencode"], 0, false, false, [proc(1, "systemd", 0, 1)]) == "left by opencode"
+    // A living Grok under its other process name still keeps what it started.
+    let grok_alive: Vec<Proc> = [proc(1, "systemd", 0, 1), proc(40, "agent-host", 1, 500)]
+    assert left_by(root, ["grok"], 0, false, false, grok_alive) == ""
+    assert left_by(root, ["grok"], 0, false, false, [proc(1, "systemd", 0, 1)]) == "left by grok"
 }
 
 test "only a windowless browser is nobody's" {

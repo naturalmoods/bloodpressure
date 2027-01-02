@@ -29,7 +29,7 @@ load       programs running or queued, ↑ rises ↓ falls; red: over CPU thread
 
 Tab        next screen: agents, ports, programs
 ↑ ↓        move the selection
-x          park an idle Claude, or stop what an agent left running
+x          park an idle agent that can be continued later
            on a parked one: remove it from the list, keep the conversation
 Enter      copy the command that continues a parked agent
 m, c       sort programs by memory or by CPU
@@ -289,9 +289,18 @@ priv fn program_order(programs: Vec<Program>, by_cpu: bool) -> Vec<u64> {
     out
 }
 
-priv fn is_agent(name: str) -> bool {
+/// Grok Build runs as `grok`, and the same binary as `agent-host` or `cursor-agent`.
+priv fn grok_name(name: str) -> bool {
     match name {
-        "claude" | "codex" | "opencode" | "gemini" | "pi" | "agy" | "muse" => true
+        "grok" | "agent-host" | "cursor-agent" => true
+        _ => false
+    }
+}
+
+priv fn is_agent(name: str) -> bool {
+    if grok_name(name) { return true }
+    match name {
+        "claude" | "codex" | "opencode" | "gemini" | "pi" | "agy" | "muse" | "vibe" | "vibe-rs" => true
         _ => false
     }
 }
@@ -317,7 +326,8 @@ priv fn find_agents(procs: Vec<Proc>, last: Map<u64, u64>, elapsed_ms: u64) -> V
         let slot = index.lookup(procs[r].pid) ?? out.len()
         if slot == out.len() {
             index.insert(procs[r].pid, slot)
-            out.push(Agent { name: procs[r].name.clone(), pid: procs[r].pid, start: procs[r].start })
+            let name = if grok_name(procs[r].name) { "grok" } else if procs[r].name == "vibe-rs" { "vibe" } else { procs[r].name.clone() }
+            out.push(Agent { name, pid: procs[r].pid, start: procs[r].start })
         }
         out[slot].rss_kb += p.rss_kb
         out[slot].cpu += cpu_of(p, last, elapsed_ms)
@@ -447,6 +457,10 @@ priv fn env_marks(env: str) -> (Vec<str>, u64) {
             "OPENCODE" => "opencode"
             "CODEX_THREAD_ID" | "CODEX_CI" => "codex"
             "CLAUDECODE" => "claude"
+            // `GROK_AGENT` also names an agent profile; the host sets it to `1`.
+            "GROK_SESSION_ID" => "grok"
+            "GROK_AGENT" => if value == "1" { "grok" } else { "" }
+            "VIBE_SESSION" => if value == "1" { "vibe" } else { "" }
             _ => ""
         }
         if kind.len() > 0 { mark_kind(mut kinds, kind) }
@@ -464,7 +478,8 @@ priv fn mark_kind(mut kinds: Vec<str>, kind: str) {
 /// `pid` when the environment named one. A pid taken over later belongs to another process.
 priv fn agent_alive(procs: Vec<Proc>, kind: str, pid: u64, start: u64) -> bool {
     for p in procs {
-        if p.name != kind || p.start > start { continue }
+        let same = p.name == kind || (kind == "grok" && grok_name(p.name)) || (kind == "vibe" && p.name == "vibe-rs")
+        if !same || p.start > start { continue }
         if pid == 0 || p.pid == pid { return true }
     }
     false
@@ -590,7 +605,7 @@ priv fn still_parked(parked: Vec<Parked>, agents: Vec<Agent>) -> Vec<Parked> {
     for p in parked {
         let resumed = false
         for a in agents {
-            if a.id == p.id && !(a.pid == p.pid && a.start == p.start) { resumed = true }
+            if a.name == p.name && a.id == p.id && !(a.pid == p.pid && a.start == p.start) { resumed = true }
         }
         if !resumed { out.push(copy_parked(p)) }
     }
@@ -622,18 +637,29 @@ priv fn add_parked(mut agents: Vec<Agent>, parked: Vec<Parked>, home: str, now_m
     }
 }
 
-/// Session ids go into a shell command unquoted, so only letters, digits and `-` are accepted.
+/// Session ids go into a shell command unquoted, so only letters, digits, `-` and `_` are accepted.
 priv fn safe_id(id: str) -> bool {
     for c in id.chars() {
-        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
         if !plain { return false }
     }
     id.len() > 0 && !id.starts_with("-")
 }
 
-/// The shell command that continues a conversation. Claude Code finds it only from its folder.
+/// Whether `x` can close this agent and keep its conversation.
+priv fn parkable(a: Agent) -> bool {
+    match a.name {
+        "claude" | "grok" | "pi" | "opencode" | "agy" | "codex" | "muse" | "vibe" => true
+        _ => false
+    }
+}
+
+/// The shell command that continues a conversation. Each tool finds it from the folder.
 priv fn resume_command(a: Agent) -> str {
-    "cd '${std.text.replace(a.cwd, "'", "'\\''")}' && claude --resume ${a.id}"
+    let cd = "cd '${std.text.replace(a.cwd, "'", "'\\''")}'"
+    if a.name == "codex" || a.name == "muse" { return "$cd && ${a.name} resume ${a.id}" }
+    let flag = if a.name == "pi" || a.name == "opencode" { "--session" } else { "--resume" }
+    "$cd && ${a.name} $flag ${a.id}"
 }
 
 /// The model of the last answer in a piece of a Claude Code transcript, without `claude-`.
@@ -698,12 +724,11 @@ priv fn advice(agents: Vec<Agent>, memory: Stall) -> str {
     if memory.some < HIGH_PRESSURE { return "" }
     let best: Option<u64> = .None
     for i in 0..agents.len() {
-        // Only Claude Code can be parked.
-        if agents[i].state != "idle" || agents[i].name != "claude" { continue }
+        if agents[i].state != "idle" || !parkable(agents[i]) { continue }
         let better = if best is .Some(b) { agents[i].rss_kb > agents[b].rss_kb } else { true }
         if better { best = .Some(i) }
     }
-    let .Some(b) = best else { return "Memory is short, and no Claude is idle" }
+    let .Some(b) = best else { return "Memory is short, and no parkable agent is idle" }
     "Memory is short: park ${agents[b].name} in ${agents[b].project} to free ${size(agents[b].rss_kb)}"
 }
 
@@ -862,6 +887,26 @@ priv fn log_end(path: str) -> (str, bool) needs { std.sys.Fs } fails { std.sys.I
     (std.text.from_utf8_lossy(tail.view_of()), len > TAIL_BYTES)
 }
 
+/// The session id at the end of a Codex rollout name, or "".
+priv fn codex_id(path: str) -> str {
+    if !path.contains("/rollout-") || !path.ends_with(".jsonl") || path.len() < 42 { return "" }
+    let id = path[path.len() - 42..path.len() - 6].clone()
+    if safe_id(id) { id } else { "" }
+}
+
+/// The top-level Muse session folder in `.../muse/sessions/YYYY/MM/DD/ID/...`, or "".
+priv fn muse_id(path: str) -> str {
+    if !path.contains("/muse/sessions/") || !path.ends_with("/session.jsonl") { return "" }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == "sessions" && i >= 1 && parts[i - 1] == "muse" && i + 4 < parts.len() {
+            let id = parts[i + 4].clone()
+            return if safe_id(id) { id } else { "" }
+        }
+    }
+    ""
+}
+
 /// Codex and Muse keep the log of their conversation open, which ties it to the process.
 priv fn open_log_activity(pid: u64) -> Option<Activity> needs { std.sys.Fs } {
     let out: Option<Activity> = .None
@@ -878,8 +923,85 @@ priv fn open_log_activity(pid: u64) -> Option<Activity> needs { std.sys.Fs } {
     out
 }
 
+/// The one conversation the open logs of `pids` name, or "" when they disagree or name none.
+priv fn open_log_id(pids: Vec<u64>) -> str needs { std.sys.Fs } {
+    let found = ""
+    for pid in pids {
+        for fd in std.sys.Fs.list("/proc/$pid/fd") ?? [] {
+            let path = std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}") ?? ""
+            let id = if codex_id(path).len() > 0 { codex_id(path) } else { muse_id(path) }
+            if id.len() == 0 { continue }
+            if found.len() == 0 { found = id }
+            else if found != id { return "" }
+        }
+    }
+    found
+}
+
+/// The session id in a Vibe lease path `.../logs/session/active/ID.lock`, or "".
+priv fn vibe_lock_id(path: str) -> str {
+    if !path.contains("/logs/session/active/") || !path.ends_with(".lock") || path.ends_with(".lock.json") { return "" }
+    let parts = path.split("/")
+    if parts.len() == 0 { return "" }
+    let file = parts[parts.len() - 1].clone()
+    if file.len() <= 5 { return "" }
+    let id = file[0..file.len() - 5].clone()
+    if safe_id(id) { id } else { "" }
+}
+
+/// The one session lease held by `pid` or a child, or "" when there is none or more than one.
+priv fn vibe_lease(procs: Vec<Proc>, pid: u64) -> str needs { std.sys.Fs } {
+    let at: Option<u64> = .None
+    for i in 0..procs.len() { if procs[i].pid == pid { at = .Some(i) } }
+    let .Some(root) = at else { return "" }
+    let found = ""
+    for i in tree_of(procs, root) {
+        for fd in std.sys.Fs.list("/proc/${procs[i].pid}/fd") ?? [] {
+            let id = vibe_lock_id(std.sys.Fs.read_link("/proc/${procs[i].pid}/fd/${fd.name}") ?? "")
+            if id.len() == 0 { continue }
+            if found.len() == 0 { found = id }
+            else if found != id { return "" }
+        }
+    }
+    found
+}
+
+/// Whether a Vibe listing says the session is in a turn. `blocked` is waiting for approval.
+priv fn vibe_activity(summary: str) -> Option<Activity> {
+    let kind = between(summary, "\"status\":{\"type\":\"", "\"")
+    if kind.len() == 0 { return .None }
+    let working = kind == "running" || kind == "blocked"
+    if !working && kind != "idle" && kind != "failed" { return .None }
+    let since = std.num.parse_u64(between(summary, "\"updatedAt\":", ",")) ?? 0
+    .Some(Activity { working, since })
+}
+
+/// A journal tail still in a turn, even if the listing has not caught up.
+/// shortcut: a message that itself contains these status words can look busy; read the session API if that happens.
+priv fn vibe_tail_working(tail: str) -> bool {
+    let run = std.num.max(last_at(tail, "\"type\":\"running\"") ?? 0, last_at(tail, "\"type\":\"blocked\"") ?? 0)
+    run > (last_at(tail, "\"type\":\"idle\"") ?? 0)
+}
+
+/// Fills in a Vibe row from the lease its app server holds, and from the session listing.
+priv fn read_vibe(mut a: Agent, procs: Vec<Proc>, home: str, now_ms: u64) needs { std.sys.Fs } {
+    let id = vibe_lease(procs, a.pid)
+    if id.len() == 0 { return }
+    let dir = "$home/.vibe/logs/session/unified/$id"
+    let summary = std.sys.Fs.read_text("$dir/listing-summary.json") ?? ""
+    let .Some(found) = vibe_activity(summary) else { return }
+    let journal = between(summary, "\"journal_path\":\"", "\"")
+    let tail = if journal.len() == 0 { "" } else if (try log_end("$dir/$journal")).ok() is .Some(read) { read.0 } else { "" }
+    let busy = found.working || vibe_tail_working(tail)
+    a.id = id
+    a.session = between(summary, "\"title\":\"", "\"")
+    a.model = between(summary, "\"active_model\":\"", "\"")
+    a.state = if busy { "working" } else { "idle" }
+    a.minutes = if found.since == 0 { 0 } else { std.u64.saturating_sub(now_ms, found.since) / 60_000 }
+}
+
 /// Pi's newest log for the folder, if written since the process started at `started`.
-priv fn pi_log_activity(home: str, cwd: str, started: u64) -> Option<Activity> needs { std.sys.Fs } {
+priv fn pi_newest(home: str, cwd: str, started: u64) -> str needs { std.sys.Fs } {
     let dir = "$home/.pi/agent/sessions/-${std.text.replace(std.text.replace(cwd, "/", "-"), ":", "-")}--"
     let newest = ""
     let time: u64 = started
@@ -892,6 +1014,22 @@ priv fn pi_log_activity(home: str, cwd: str, started: u64) -> Option<Activity> n
             }
         }
     }
+    newest
+}
+
+/// The session id in a Pi log name `TIME_ID.jsonl`.
+priv fn pi_id(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { return "" }
+    let file = parts[parts.len() - 1].clone()
+    if !file.ends_with(".jsonl") || file.len() <= 6 { return "" }
+    let stem = file[0..file.len() - 6].clone()
+    let .Some(at) = (try std.text.rfind(stem, "_")).ok() else { return "" }
+    stem[at + 1..].clone()
+}
+
+priv fn pi_log_activity(home: str, cwd: str, started: u64) -> Option<Activity> needs { std.sys.Fs } {
+    let newest = pi_newest(home, cwd, started)
     if newest.len() == 0 { return .None }
     if (try log_end(newest)).ok() is .Some(read) { return pi_activity(read.0) }
     .None
@@ -905,6 +1043,92 @@ priv fn ask(db: str, sql: str) -> Option<Activity> needs { std.sys.Fs, std.sys.P
         stdout: .Capture, stderr: .Null, timeout_ns: 500_000_000,
     }
     if (try std.sys.Process.run(cmd)).ok() is .Some(out) { row_activity(out.stdout) } else { .None }
+}
+
+/// One text answer of `sqlite3`, "" when the query fails or finds nothing.
+priv fn ask_text(db: str, sql: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(db) ?? false) { return "" }
+    let cmd = std.sys.Command {
+        program: "sqlite3", args: ["-readonly", "-batch", "-init", "/dev/null", "-separator", " ", db.clone(), sql.clone()], cwd: "",
+        stdout: .Capture, stderr: .Null, timeout_ns: 500_000_000,
+    }
+    if (try std.sys.Process.run(cmd)).ok() is .Some(out) { out.stdout.trim() } else { "" }
+}
+
+/// The session an idle Pi, OpenCode or agy would continue, "" when it cannot be named.
+priv fn other_id(name: str, home: str, cwd: str, started: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    let quoted = std.text.replace(cwd, "'", "''")
+    match name {
+        "pi" => pi_id(pi_newest(home, cwd, started))
+        "opencode" => ask_text("$home/.local/share/opencode/opencode.db", "select id from session_v2 where parent_id is null and directory = '$quoted' and max(ifnull(time_busy,0), ifnull(time_idle,0)) >= $started order by max(ifnull(time_busy,0), ifnull(time_idle,0)) desc limit 1")
+        "agy" => ask_text("$home/.gemini/antigravity-cli/conversation_summaries.db", "select conversation_id from conversation_summaries where instr(workspace_uris, '\"file://$quoted\"') > 0 and cast(strftime('%s', last_modified_time) as integer) * 1000 >= $started order by last_modified_time desc limit 1")
+        _ => ""
+    }
+}
+
+/// What Grok writes about a session in `meta.json`. Undocumented, so a missing field stays empty.
+@derive(std.Json)
+pub struct GrokMeta { title: str = "" }
+
+/// The session id in a lease path `.../agent-host/session-leases/ID.lock`, or "".
+priv fn lease_id(path: str) -> str {
+    if !path.contains("/agent-host/session-leases/") || !path.ends_with(".lock") || path.len() <= 5 { return "" }
+    let parts = path.split("/")
+    if parts.len() == 0 { return "" }
+    let file = parts[parts.len() - 1].clone()
+    if file.len() <= 5 { return "" }
+    file[0..file.len() - 5].clone()
+}
+
+/// The session folder that belongs to a lease file.
+priv fn session_dir(lease: str) -> str {
+    let dir = std.text.replace(lease, "/session-leases/", "/sessions/")
+    if dir.ends_with(".lock") && dir.len() > 5 { return dir[0..dir.len() - 5].clone() }
+    dir
+}
+
+/// The lease Grok holds open for its session, or "".
+priv fn grok_lease(pid: u64) -> str needs { std.sys.Fs } {
+    for fd in std.sys.Fs.list("/proc/$pid/fd") ?? [] {
+        let path = std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}") ?? ""
+        if lease_id(path).len() > 0 { return path }
+    }
+    ""
+}
+
+/// Whether Grok is in a turn: on Linux it holds `systemd-inhibit` only then.
+/// shortcut: without `systemd-inhibit` on PATH a working Grok looks idle; read a turn file if that tool is gone.
+priv fn grok_in_turn(procs: Vec<Proc>, pid: u64) -> bool needs { std.sys.Fs } {
+    let at: Option<u64> = .None
+    for i in 0..procs.len() { if procs[i].pid == pid { at = .Some(i) } }
+    let .Some(root) = at else { return false }
+    for i in tree_of(procs, root) {
+        if procs[i].name != "systemd-inhibit" { continue }
+        let cmd = std.sys.Fs.read_text("/proc/${procs[i].pid}/cmdline") ?? ""
+        if cmd.contains("agent turn in progress") { return true }
+    }
+    false
+}
+
+/// Fills in a Grok row from the session its lease names, and from whether a turn is running.
+priv fn read_grok(mut a: Agent, procs: Vec<Proc>, now_ms: u64) needs { std.sys.Fs } {
+    let working = grok_in_turn(procs, a.pid)
+    let lease = grok_lease(a.pid)
+    let id = lease_id(lease)
+    if id.len() == 0 {
+        if working { a.state = "working" }
+        return
+    }
+    let dir = session_dir(lease)
+    let meta = if (try std.json.decode<GrokMeta>(std.sys.Fs.read_text("$dir/meta.json") ?? "")).ok() is .Some(m) { m } else { GrokMeta {} }
+    let lines = (std.sys.Fs.read_text("$dir/grok-session-model") ?? "").lines()
+    let model = if lines.len() > 0 { lines[0].clone() } else { "" }
+    a.id = id
+    a.session = meta.title.clone()
+    a.model = model
+    a.state = if working { "working" } else { "idle" }
+    let since = time_ms((std.sys.Fs.read_text("$dir/grok-last-active-at") ?? "").trim())
+    a.minutes = if since == 0 { 0 } else { std.u64.saturating_sub(now_ms, since) / 60_000 }
 }
 
 /// The state of an agent other than Claude Code. `pids`: its process and the children of the same
@@ -986,12 +1210,34 @@ priv fn park(a: Agent) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     let lock = lock_parked(home)?
     defer std.sys.Fs.close_quiet(move lock)
     // Look again: since the question it may have started working, exited or been replaced.
-    let session = std.json.decode<Session>(std.sys.Fs.read_text("$home/.claude/sessions/${a.pid}.json")?)?
     let .Some(proc) = parse_proc(std.sys.Fs.read_text("/proc/${a.pid}/stat")?) else { return "Not parked: it has exited" }
-    let same = proc.start == a.start && session.procStart == "${a.start}" && session.sessionId == a.id
-    if !same || session.status != "idle" { return "Not parked: it is no longer idle" }
+    if proc.start != a.start || !parkable(a) { return "Not parked: it is no longer idle" }
+    if a.name == "grok" {
+        let procs = procs_of(pids()?)
+        if grok_in_turn(procs, a.pid) || lease_id(grok_lease(a.pid)) != a.id { return "Not parked: it is no longer idle" }
+    } else if a.name == "vibe" {
+        let procs = procs_of(pids()?)
+        let row = copy_agent(a)
+        read_vibe(mut row, procs, home, 0)
+        if row.id != a.id || row.state != "idle" { return "Not parked: it is no longer idle" }
+    } else if a.name == "claude" {
+        let session = std.json.decode<Session>(std.sys.Fs.read_text("$home/.claude/sessions/${a.pid}.json")?)?
+        if session.procStart != "${a.start}" || session.sessionId != a.id || session.status != "idle" {
+            return "Not parked: it is no longer idle"
+        }
+    } else if a.name == "codex" || a.name == "muse" {
+        let procs = procs_of(pids()?)
+        let own = [p.pid for p in procs if p.pid == a.pid || (p.parent == a.pid && p.name == a.name)]
+        let .Some(found) = other_activity(a.name, own, home, a.cwd, 0, true) else { return "Not parked: it is no longer idle" }
+        if found.working || open_log_id(own) != a.id { return "Not parked: it is no longer idle" }
+    } else {
+        let boot = (std.num.parse_u64(between(std.sys.Fs.read_text("/proc/stat")?, "btime ", "\n")) ?? 0) * 1000
+        let started = boot + a.start * 10
+        let .Some(found) = other_activity(a.name, [a.pid], home, a.cwd, started, true) else { return "Not parked: it is no longer idle" }
+        if found.working || other_id(a.name, home, a.cwd, started) != a.id { return "Not parked: it is no longer idle" }
+    }
     let before = load_parked(home)?
-    let parked = without(before, a.id)
+    let parked = without(before, a.name, a.id)
     parked.push(Parked {
         id: a.id.clone(), cwd: a.cwd.clone(), name: a.name.clone(), session: a.session.clone(),
         model: a.model.clone(), pid: a.pid, start: a.start,
@@ -1008,13 +1254,15 @@ priv fn park(a: Agent) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     "Parked ${a.project}. Select it and press Enter for the command that continues it"
 }
 
-priv fn without(parked: Vec<Parked>, id: str) -> Vec<Parked> { [copy_parked(p) for p in parked if p.id != id] }
+priv fn without(parked: Vec<Parked>, name: str, id: str) -> Vec<Parked> {
+    [copy_parked(p) for p in parked if p.name != name || p.id != id]
+}
 
 priv fn forget(a: Agent) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let home = std.sys.Env.var("HOME") ?? ""
     let lock = lock_parked(home)?
     defer std.sys.Fs.close_quiet(move lock)
-    save_parked(home, without(load_parked(home)?, a.id))?
+    save_parked(home, without(load_parked(home)?, a.name, a.id))?
     "Removed from the list. Still there with: ${resume_command(a)}"
 }
 
@@ -1173,7 +1421,16 @@ priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     for a in mut agents {
         let cwd = folders[n].clone()
         n += 1
+        a.cwd = cwd.clone()
         a.project = project_of(cwd, home)
+        if a.name == "grok" {
+            read_grok(mut a, procs, wall)
+            continue
+        }
+        if a.name == "vibe" {
+            read_vibe(mut a, procs, home, wall)
+            continue
+        }
         if a.name != "claude" {
             // OpenCode's background server; the work belongs to the windows connected to it.
             if (std.sys.Fs.read_text("/proc/${a.pid}/cmdline") ?? "").contains("\0serve\0") {
@@ -1186,6 +1443,9 @@ priv fn collect(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
             if other_activity(a.name, own, home, cwd, boot + a.start * 10, alike == 1) is .Some(found) {
                 a.state = if found.working { "working" } else { "idle" }
                 a.minutes = if found.since == 0 { 0 } else { std.u64.saturating_sub(wall, found.since) / 60_000 }
+                if parkable(a) {
+                    a.id = if a.name == "codex" || a.name == "muse" { open_log_id(own) } else { other_id(a.name, home, cwd, boot + a.start * 10) }
+                }
             }
             continue
         }
@@ -1346,7 +1606,7 @@ priv fn bar_note(s: State, mut v: tui.View<Msg>, parts: Vec<Slice>) {
         kb += p.kb
         if !p.chosen { continue }
         let a = s.agents[std.num.min(s.agent_table.selected, s.agents.len() - 1)]
-        let closable = a.state == "leftover" || (a.state == "idle" && a.name == "claude")
+        let closable = a.state == "leftover" || (a.state == "idle" && parkable(a))
         v.row(.{ width: .Fill }) { mut v =>
             v.spacer(.fixed((9 + from).to_u16()), .fixed(1))
             v.text("└", .{ foreground: slice_color(p.state, true) })
@@ -1714,10 +1974,13 @@ priv fn choose(mut s: State, x: bool) {
         s.request = if x { .Forget } else { .Copy }
     } else if !x {
         return
-    } else if s.agents[i].state != "idle" || s.agents[i].name != "claude" {
-        s.notice = "Only an idle Claude can be parked"
+    } else if !parkable(s.agents[i]) || s.agents[i].state != "idle" {
+        s.notice = "Only an idle agent that can be continued can be parked"
         return
-    } else if s.agents[i].transcript_len == 0 {
+    } else if s.agents[i].name == "claude" && s.agents[i].transcript_len == 0 {
+        s.notice = "Nothing to continue later: this agent has no conversation yet"
+        return
+    } else if s.agents[i].name != "claude" && s.agents[i].id.len() == 0 {
         s.notice = "Nothing to continue later: this agent has no conversation yet"
         return
     } else {

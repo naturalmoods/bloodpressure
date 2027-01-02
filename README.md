@@ -24,7 +24,7 @@ curl -fLo ~/.local/bin/bp https://github.com/naturalmoods/bloodpressure/releases
 chmod +x ~/.local/bin/bp
 ```
 
-Or build it with [Blood](https://github.com/anomalyco/blood) 0.0.26:
+Or build it with [Blood](https://github.com/anomalyco/blood) 0.0.30:
 
 ```sh
 blood build --opt z -o bp

@@ -195,6 +195,27 @@ test "x asks first, and only parks an idle agent with a conversation" {
     assert app.contains("45938965e40e") && app.contains("q quit")
 }
 
+test "bp list says what can be parked and how to continue what was" {
+    let agents: Vec<Agent> = [
+        Agent { name: "claude", pid: 2, start: 1, rss_kb: 2048, state: "idle", transcript_len: 9, id: "ab", cwd: "/x" },
+        Agent { name: "claude", pid: 3, start: 1, state: "working", transcript_len: 9, id: "cd" },
+        Agent { name: "claude", pid: 4, start: 1, state: "idle", id: "ef" },
+        Agent { name: "codex", pid: 5, start: 1 },
+        Agent { name: "claude", pid: 0, start: 1, state: "parked", id: "gh", cwd: "/y" },
+        Agent { name: "claude", pid: 0, start: 1, state: "parked", id: "$(x)", cwd: "/y" },
+    ]
+    let state = State { agents: move agents, pressure: .Some(Pressure { memory: Stall { some: 126, all: 30 } }) }
+    let out = listing(state)
+    assert [a.can_park for a in out.agents] == [true, false, false, false, false, false]
+    assert out.agents[3].state == "unknown"
+    assert out.agents[0].resume == "" && out.agents[4].resume == "cd '/y' && claude --resume gh" && out.agents[5].resume == ""
+    assert std.json.encode(out).contains("\"memory_some\":12.6")
+    provide { std.sys.Host } {
+        // Refused before anything is touched.
+        for pid in [0u64, 3, 4, 5, 99] { assert !park_pid(state, pid).parked }
+    }
+}
+
 test "an agent with an unsafe session id is refused" {
     assert safe_id("9315fede-ef99-43fe-9fca-45938965e40e") && safe_id("ses_d3d83aab9ffe45IfYwyM8sASbw")
     for id in ["", "ab; touch x", "$(x)", "a\nb", "--help"] {

@@ -29,6 +29,17 @@ Coding agents stay open after they finish. Each one keeps its memory, and so do 
 
 Press `?` for all keys.
 
+## For scripts and AI agents
+
+Two commands work without a terminal and print JSON:
+
+```sh
+bp list        # memory, pressure, and every agent with its PID, state and can_park
+bp park 48213  # closes that idle agent, and prints the command that continues it
+```
+
+`bp park` refuses an agent that is working or has no conversation to continue. The exit code is 0 when it worked, 1 when it did not, and 2 for a wrong call. An agent should ask you first: an idle one may be a window you still need. Leftovers are in the list, but only `x` on the screen stops them.
+
 ## Install
 
 The command at the top downloads the latest release. It needs glibc 2.34 or newer, and `~/.local/bin` in your `PATH`. Optional: `wl-copy` for the clipboard, `sqlite3` for the state of OpenCode and agy.
